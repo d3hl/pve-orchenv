@@ -17,3 +17,10 @@ config/e2e-token-secret
 
 # Boot server minimal secrets (rendered from the vault by bootserver.sh, deleted after use)
 answer-secrets*
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

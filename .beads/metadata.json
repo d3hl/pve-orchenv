@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "pve_orchenv",
+  "project_id": "f21d5d7b-5bc2-44dc-98a4-34705166cab4"
+}
