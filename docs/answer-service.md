@@ -102,8 +102,11 @@ Statuses:
 
 ## Fail-closed behaviour
 
-On every error `/boot` returns `400` or `404`, and `/answer` returns `400`, `404` or
-`413`; neither returns `500` and neither returns an answer. An `answer.toml` is
+For every error the route itself handles, `/boot` returns `400` or `404`, and `/answer`
+returns `400` or `404`; neither returns `500` and neither returns an answer. Flask can
+also answer on these paths with its own framework responses, which carry no answer and
+write no audit line: `405` for a method other than the one `/boot` or `/answer` accepts,
+and `413` when `/answer` reads a body over 1 MiB. An `answer.toml` is
 returned only after the host has been marked `served`. The state-changing routes are
 different: `/done` and `/reset` return `500` when their state write fails (with audit
 outcome `state-error`), because the caller must know the transition did not happen, and
