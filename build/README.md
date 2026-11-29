@@ -80,6 +80,8 @@ The PVE OVMF firmware on the test host offers no network-boot option for virtio 
 
 One Podman pod (`pve-orchenv-bootserver`, host networking, `bootserver/pod.yaml` rendered per site) runs: `tftp` (dnsmasq, TFTP only, udp/69, serves the site dist dir), `web` (nginx on `BOOTSERVER_HTTP_PORT`, serves dist read-only and proxies `/answer`, `/boot/`, `/first-boot/`, `/done/`, `/reset/`, `/status` to the answer service) and `answer` (gunicorn, 1 sync worker, on 127.0.0.1:8000). Install state lives in the named volume `pve-orchenv-state`.
 
+Routes, responses, install-state changes and audit outcomes: [docs/answer-service.md](../docs/answer-service.md).
+
 Secrets on the boot server: only a minimal secrets file with the root password hash and the root SSH public keys. `bootserver.sh` renders it on the workstation from the vault (`answer.cli export-secrets`, a 0600 temp file under `cache/`, deleted when the script exits, never printed) and feeds it on stdin (ssh stdin for a remote site) into the Podman secret `answer_secrets`. It is never in an image, manifest file or argv. Podman's file driver keeps it on the boot server's disk (root/user-only) until `down` removes it. The vault (`inventory/group_vars/all/vault.yml`) and `config/vault-pass` never leave the workstation: `deploy` rsyncs only the site's inventory files and `group_vars/all/main.yml` and deletes anything else under the remote `inventory/` (including a `vault.yml` an earlier version shipped). The same path is used for local and remote sites.
 
 ```
