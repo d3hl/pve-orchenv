@@ -1,0 +1,1447 @@
+"""pve_worker_vm.py exercised against a fake Proxmox HTTPS API on 127.0.0.1.
+
+Nothing here contacts a real host or runs a playbook. The module under test is loaded
+from its role path, and every request goes to a throwaway TLS server whose CA and
+server certificate are generated for this session only. The fake keeps all state in
+memory and records every request so refusals can prove that nothing was written.
+"""
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import importlib.util
+import ipaddress
+import json
+import re
+import ssl
+import sys
+import threading
+import traceback
+import urllib.parse
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from ansible.module_utils.testing import patch_module_args
+
+REPO = Path(__file__).resolve().parents[3]
+MODULE_PATH = REPO / "ansible" / "roles" / "worker_vm" / "library" / "pve_worker_vm.py"
+WORKER_PLAYBOOK = REPO / "ansible" / "worker.yml"
+ROLE_DEFAULTS = REPO / "ansible" / "roles" / "worker_vm" / "defaults" / "main.yml"
+ROLE_TASKS = REPO / "ansible" / "roles" / "worker_vm" / "tasks" / "main.yml"
+E2E_VARS = REPO / "ansible" / "e2e_vars.yml"
+
+MIB = 1024 * 1024
+
+TOKEN_ID = "worker@pve!orca"
+TOKEN_SECRET = "test-secret-+/=value"
+
+NAME = "orca-worker-vm"
+VMID = 120
+STORAGE = "local-lvm"
+BRIDGE = "vmbr0"
+IMAGE_STORAGE = "local"
+IMAGE_VOLID = "local:import/debian-13-worker.qcow2"
+IMAGE_SIZE = 2_147_483_648
+CI_USER = "orca"
+SSH_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFictionalWorkerTestKey orca@example"
+CIDR = "192.0.2.20/24"
+GATEWAY = "192.0.2.1"
+NAMESERVER = "192.0.2.53"
+
+
+def load_module():
+    name = "pve_worker_vm_under_test"
+    spec = importlib.util.spec_from_file_location(name, MODULE_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {MODULE_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+mod = load_module()
+
+
+# --- Fixtures ---------------------------------------------------------------
+
+
+def _write_key(path, key):
+    from cryptography.hazmat.primitives import serialization
+
+    path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+
+
+def _write_cert(path, cert):
+    from cryptography.hazmat.primitives import serialization
+
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+
+
+@pytest.fixture(scope="session")
+def certs(tmp_path_factory):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    def new_key():
+        return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def new_ca(common_name):
+        key = new_key()
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(dt.datetime(2020, 1, 1))
+            .not_valid_after(dt.datetime(2050, 1, 1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256())
+        )
+        return key, cert
+
+    ca_key, ca_cert = new_ca("pve-worker-test-ca")
+    other_key, other_cert = new_ca("pve-worker-test-other-ca")
+
+    server_key = new_key()
+    server_cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "pve-worker-test")]))
+        .issuer_name(ca_cert.subject)
+        .public_key(server_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(dt.datetime(2020, 1, 1))
+        .not_valid_after(dt.datetime(2050, 1, 1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    directory = tmp_path_factory.mktemp("pve-worker-certs")
+    paths = SimpleNamespace(
+        ca=directory / "ca.pem",
+        other_ca=directory / "other-ca.pem",
+        cert=directory / "server.pem",
+        key=directory / "server.key",
+    )
+    _write_cert(paths.ca, ca_cert)
+    _write_cert(paths.other_ca, other_cert)
+    _write_cert(paths.cert, server_cert)
+    _write_key(paths.key, server_key)
+    del other_key
+    return paths
+
+
+def good_config(**overrides):
+    config = {
+        "name": NAME,
+        "tags": "orca-worker",
+        "cores": 4,
+        "cpu": "host",
+        "memory": 8192,
+        "balloon": 0,
+        "onboot": 1,
+        "ciuser": CI_USER,
+        "sshkeys": urllib.parse.quote(SSH_KEY, safe=""),
+        "ipconfig0": f"ip={CIDR},gw={GATEWAY}",
+        "nameserver": NAMESERVER,
+        "ciupgrade": 0,
+        "scsihw": "virtio-scsi-single",
+        "scsi0": f"{STORAGE}:vm-{VMID}-disk-0,size=60G",
+        "ide2": f"{STORAGE}:vm-{VMID}-cloudinit,media=cdrom",
+        "net0": "virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0",
+        "boot": "order=scsi0",
+        "serial0": "socket",
+        "digest": "digest-1",
+    }
+    config.update(overrides)
+    return config
+
+
+@dataclass
+class Recorded:
+    method: str
+    path: str
+    form: dict
+    auth_present: bool
+
+
+def _first_values(parsed):
+    return {key: values[0] for key, values in parsed.items()}
+
+
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+class FakePve:
+    """In-memory Proxmox API with injectable failures and a request log."""
+
+    def __init__(self, certs):
+        self.node = "pve-test"
+        self.token_id = TOKEN_ID
+        self.token_secret = TOKEN_SECRET
+        self.expected_auth = f"PVEAPIToken={TOKEN_ID}={TOKEN_SECRET}"
+        self.guests = {"qemu": {}, "lxc": {}}
+        self.configs = {"qemu": {}, "lxc": {}}
+        self.storage_status = {
+            IMAGE_STORAGE: {"content": "iso,vztmpl,import"},
+            STORAGE: {"content": "images,rootdir"},
+        }
+        self.storage_content = {
+            IMAGE_STORAGE: [
+                {"volid": IMAGE_VOLID, "size": IMAGE_SIZE, "content": "import"}
+            ]
+        }
+        self.permissions = {"/vms": {"VM.Audit": 1}}
+        self.tasks = {}
+        self.task_serial = 0
+        self.next_task_states = []
+        self.errors = {}
+        self.default_error = None
+        self.apply_config_updates = True
+        self.log = []
+
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                fake.handle(self, "GET")
+
+            def do_POST(self):
+                fake.handle(self, "POST")
+
+            def do_PUT(self):
+                fake.handle(self, "PUT")
+
+            def do_DELETE(self):
+                fake.handle(self, "DELETE")
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = QuietServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(certs.cert), str(certs.key))
+        self.httpd.socket = context.wrap_socket(self.httpd.socket, server_side=True)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"https://127.0.0.1:{self.port}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def add_guest(
+        self,
+        vmid=VMID,
+        kind="qemu",
+        name=NAME,
+        status="stopped",
+        tags="orca-worker",
+        maxmem=8192 * MIB,
+        include_maxmem=True,
+        config=None,
+        **config_overrides,
+    ):
+        row = {"vmid": vmid, "name": name, "status": status, "tags": tags}
+        if include_maxmem:
+            row["maxmem"] = maxmem
+        self.guests[kind][vmid] = row
+        if config is None:
+            if kind == "qemu":
+                config = good_config(name=name, tags=tags, **config_overrides)
+            else:
+                config = {"name": name, "tags": tags, "onboot": 0, **config_overrides}
+        self.configs[kind][vmid] = config
+
+    def new_task(self, states=None):
+        if states is None:
+            states = (
+                self.next_task_states.pop(0)
+                if self.next_task_states
+                else [{"status": "stopped", "exitstatus": "OK"}]
+            )
+        upid = f"UPID:{self.node}:00000000:00000000:00000000:qm:{self.task_serial}:root@pam:"
+        self.task_serial += 1
+        self.tasks[upid] = list(states)
+        return upid
+
+    def respond(self, handler, status, payload, reason=None, headers=None):
+        if isinstance(payload, bytes):
+            body = payload
+        elif isinstance(payload, str):
+            body = payload.encode()
+        else:
+            body = json.dumps(payload).encode()
+        handler.send_response(status, reason)
+        handler.send_header("Content-Type", "application/json")
+        for key, value in (headers or {}).items():
+            handler.send_header(key, value)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def handle(self, handler, method):
+        parsed = urllib.parse.urlsplit(handler.path)
+        length = int(handler.headers.get("Content-Length") or 0)
+        raw = handler.rfile.read(length) if length else b""
+        source = raw.decode() if method in ("POST", "PUT") else parsed.query
+        form = _first_values(urllib.parse.parse_qs(source, keep_blank_values=True))
+        auth = handler.headers.get("Authorization")
+        self.log.append(Recorded(method, parsed.path, form, auth is not None))
+        if auth != self.expected_auth:
+            self.respond(handler, 401, {"data": None})
+            return
+        override = self.errors.get((method, parsed.path)) or self.default_error
+        if override:
+            self.respond(
+                handler,
+                override.get("status", 500),
+                override.get("body", {}),
+                override.get("reason"),
+                override.get("headers"),
+            )
+            return
+        status, payload = self.route(method, parsed.path, form)
+        self.respond(handler, status, payload)
+
+    def route(self, method, path, form):
+        prefix = "/api2/json"
+        if not path.startswith(prefix):
+            return 404, {"data": None}
+        path = path[len(prefix) :]
+
+        if method == "GET" and path == "/access/permissions":
+            return 200, {"data": self.permissions}
+
+        match = re.fullmatch(r"/nodes/([^/]+)/(qemu|lxc)", path)
+        if match and method == "GET":
+            node, kind = match.groups()
+            if node != self.node:
+                return 404, {"data": None}
+            return 200, {"data": list(self.guests[kind].values())}
+
+        match = re.fullmatch(r"/nodes/([^/]+)/(qemu|lxc)/(\d+)/config", path)
+        if match:
+            node, kind, raw_vmid = match.groups()
+            vmid = int(raw_vmid)
+            if node != self.node or vmid not in self.configs[kind]:
+                return 404, {"data": None}
+            if method == "GET":
+                return 200, {"data": dict(self.configs[kind][vmid])}
+            if method == "PUT" and kind == "qemu":
+                if self.apply_config_updates:
+                    self.configs[kind][vmid].update(form)
+                return 200, {"data": None}
+
+        match = re.fullmatch(r"/nodes/([^/]+)/qemu/(\d+)/resize", path)
+        if match and method == "PUT":
+            node, raw_vmid = match.groups()
+            vmid = int(raw_vmid)
+            if node != self.node or vmid not in self.configs["qemu"]:
+                return 404, {"data": None}
+            config = self.configs["qemu"][vmid]
+            parts = config["scsi0"].split(",")
+            parts = [parts[0]] + [part for part in parts[1:] if not part.startswith("size=")]
+            parts.append(f"size={form['size']}")
+            config["scsi0"] = ",".join(parts)
+            return 200, {"data": self.new_task()}
+
+        if method == "POST" and path == f"/nodes/{self.node}/qemu":
+            vmid = int(form["vmid"])
+            storage = form["scsi0"].split(":", 1)[0]
+            config = {key: value for key, value in form.items() if key != "vmid"}
+            config["scsi0"] = f"{storage}:vm-{vmid}-disk-0"
+            config["digest"] = "digest-created"
+            self.configs["qemu"][vmid] = config
+            self.guests["qemu"][vmid] = {
+                "vmid": vmid,
+                "name": form.get("name", ""),
+                "status": "stopped",
+                "tags": form.get("tags", ""),
+                "maxmem": int(form.get("memory", "0")) * MIB,
+            }
+            return 200, {"data": self.new_task()}
+
+        match = re.fullmatch(r"/nodes/([^/]+)/qemu/(\d+)/status/start", path)
+        if match and method == "POST":
+            node, raw_vmid = match.groups()
+            vmid = int(raw_vmid)
+            if node != self.node or vmid not in self.guests["qemu"]:
+                return 404, {"data": None}
+            return 200, {"data": self.new_task()}
+
+        match = re.fullmatch(r"/nodes/([^/]+)/tasks/(.+)/status", path)
+        if match and method == "GET":
+            node, raw_upid = match.groups()
+            if node != self.node:
+                return 404, {"data": None}
+            upid = urllib.parse.unquote(raw_upid)
+            states = self.tasks.get(upid)
+            if not states:
+                return 404, {"data": None}
+            state = states.pop(0) if len(states) > 1 else states[0]
+            if isinstance(state, dict) and "__http__" in state:
+                error = state["__http__"]
+                return error.get("status", 500), error.get("body", {})
+            return 200, {"data": state}
+
+        if method == "DELETE" and path == f"/nodes/{self.node}/qemu/{VMID}":
+            self.guests["qemu"].pop(VMID, None)
+            self.configs["qemu"].pop(VMID, None)
+            return 200, {"data": self.new_task()}
+
+        match = re.fullmatch(r"/nodes/([^/]+)/qemu/(\d+)", path)
+        if match and method == "DELETE":
+            node, raw_vmid = match.groups()
+            vmid = int(raw_vmid)
+            if node != self.node or vmid not in self.guests["qemu"]:
+                return 404, {"data": None}
+            self.guests["qemu"].pop(vmid, None)
+            self.configs["qemu"].pop(vmid, None)
+            return 200, {"data": self.new_task()}
+
+        match = re.fullmatch(r"/nodes/([^/]+)/storage/([^/]+)/status", path)
+        if match and method == "GET":
+            node, storage = match.groups()
+            if node != self.node or storage not in self.storage_status:
+                return 404, {"data": None}
+            return 200, {"data": dict(self.storage_status[storage])}
+
+        match = re.fullmatch(r"/nodes/([^/]+)/storage/([^/]+)/content", path)
+        if match and method == "GET":
+            node, storage = match.groups()
+            if node != self.node or storage not in self.storage_content:
+                return 404, {"data": None}
+            return 200, {"data": list(self.storage_content[storage])}
+
+        return 404, {"data": None}
+
+
+@pytest.fixture
+def fake(certs):
+    server = FakePve(certs)
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+def make_settings(fake, **overrides):
+    values = {
+        "node": fake.node,
+        "vmid": VMID,
+        "name": NAME,
+        "storage": STORAGE,
+        "bridge": BRIDGE,
+        "image_volid": IMAGE_VOLID,
+        "image_size": IMAGE_SIZE,
+        "ci_user": CI_USER,
+        "ssh_key": SSH_KEY,
+        "ipv4_cidr": CIDR,
+        "gateway": GATEWAY,
+        "nameserver": NAMESERVER,
+    }
+    values.update(overrides)
+    return mod.Settings(**values)
+
+
+def make_api(fake, certs, **overrides):
+    url = overrides.pop("url", fake.url)
+    ca_file = overrides.pop("ca_file", str(certs.ca))
+    secret = overrides.pop("secret", TOKEN_SECRET)
+    return mod.Api(url, ca_file, TOKEN_ID, secret, **overrides)
+
+
+def writes(fake):
+    return [entry for entry in fake.log if entry.method != "GET"]
+
+
+def call_action(action, api, settings, confirm=NAME):
+    if action == "provision":
+        return mod.provision(api, settings, 0, 0)
+    if action == "start":
+        return mod.start(api, settings, 0, 0)
+    return mod.destroy(api, settings, confirm, 0, 0)
+
+
+def module_args(fake, certs, **overrides):
+    args = {
+        "action": "provision",
+        "api_url": fake.url,
+        "ca_file": str(certs.ca),
+        "token_id": TOKEN_ID,
+        "token_secret": TOKEN_SECRET,
+        "node": fake.node,
+        "vmid": VMID,
+        "name": NAME,
+        "storage": STORAGE,
+        "bridge": BRIDGE,
+        "image_volid": IMAGE_VOLID,
+        "image_size": IMAGE_SIZE,
+        "ci_user": CI_USER,
+        "ssh_key": SSH_KEY,
+        "ipv4_cidr": CIDR,
+        "gateway": GATEWAY,
+        "nameserver": NAMESERVER,
+    }
+    args.update(overrides)
+    return args
+
+
+# --- Api: TLS and transport --------------------------------------------------
+
+
+def test_untrusted_ca_is_refused_without_a_request(fake, certs):
+    api = make_api(fake, certs, ca_file=str(certs.other_ca))
+    with pytest.raises(mod.WorkerError):
+        api.request("GET", "/access/permissions")
+    assert fake.log == []
+
+
+def test_hostname_mismatch_is_refused(fake, certs):
+    api = make_api(fake, certs, url=f"https://localhost:{fake.port}")
+    with pytest.raises(mod.WorkerError):
+        api.request("GET", "/access/permissions")
+    assert fake.log == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8006",
+        "https://user:pass@127.0.0.1:8006",
+        "https://127.0.0.1:8006/?x=1",
+        "https://127.0.0.1:8006/#fragment",
+    ],
+)
+def test_bad_api_url_is_refused(fake, certs, url):
+    with pytest.raises(mod.WorkerError):
+        mod.Api(url, str(certs.ca), TOKEN_ID, TOKEN_SECRET)
+
+
+def test_redirect_is_not_followed(fake, certs):
+    fake.errors[("GET", "/api2/json/access/permissions")] = {
+        "status": 302,
+        "body": {"data": {"redirected": True}},
+        "headers": {"Location": "/api2/json/access/permissions"},
+    }
+    api = make_api(fake, certs)
+    with pytest.raises(mod.WorkerError) as info:
+        api.request("GET", "/access/permissions")
+    assert "302" in str(info.value)
+    assert len(fake.log) == 1
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_failures_are_reported(fake, certs, status):
+    fake.default_error = {"status": status, "body": {"data": None}}
+    api = make_api(fake, certs)
+    with pytest.raises(mod.WorkerError) as info:
+        api.request("GET", "/access/permissions")
+    assert str(status) in str(info.value)
+
+
+@pytest.mark.parametrize("body", ["{not json", [], {"no_data": 1}])
+def test_malformed_responses_are_refused(fake, certs, body):
+    fake.errors[("GET", "/api2/json/access/permissions")] = {"status": 200, "body": body}
+    api = make_api(fake, certs)
+    with pytest.raises(mod.WorkerError):
+        api.request("GET", "/access/permissions")
+
+
+def test_missing_data_key_is_refused(fake, certs):
+    fake.errors[("GET", "/api2/json/access/permissions")] = {
+        "status": 200,
+        "body": {"value": 1},
+    }
+    api = make_api(fake, certs)
+    with pytest.raises(mod.WorkerError) as info:
+        api.request("GET", "/access/permissions")
+    assert "data" in str(info.value)
+
+
+def test_newline_secret_never_reaches_the_message(fake, certs):
+    api = mod.Api(fake.url, str(certs.ca), TOKEN_ID, "bad\nsecret")
+    with pytest.raises(mod.WorkerError) as info:
+        api.request("GET", "/access/permissions")
+    rendered = str(info.value) + traceback.format_exc()
+    assert "bad" not in rendered
+    assert "secret" not in rendered
+    assert fake.log == []
+
+
+def test_echoed_secret_is_redacted(fake, certs):
+    quoted = urllib.parse.quote(TOKEN_SECRET, safe="")
+    quoted_plus = urllib.parse.quote_plus(TOKEN_SECRET)
+    fake.default_error = {
+        "status": 401,
+        "reason": f"denied {TOKEN_SECRET}",
+        "body": f"token {TOKEN_SECRET} or {quoted} or {quoted_plus}",
+    }
+    api = make_api(fake, certs)
+    with pytest.raises(mod.WorkerError) as info:
+        api.request("GET", "/access/permissions")
+    rendered = str(info.value) + traceback.format_exc()
+    assert TOKEN_SECRET not in rendered
+    assert quoted not in rendered
+    assert quoted_plus not in rendered
+
+
+# --- Visibility -------------------------------------------------------------
+
+
+def test_full_visibility_map_is_accepted(fake, certs):
+    fake.permissions = {
+        "/vms": {"VM.Audit": 1},
+        "/vms/120": {"VM.Audit": 1},
+        "/storage/local": {"Datastore.Audit": 1},
+    }
+    mod.require_full_visibility(make_api(fake, certs))
+    assert len(fake.log) == 1
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        {},
+        {"/vms": {"VM.Audit": 0}},
+        {"/vms": {}},
+        {"/vms": {"VM.Audit": 1}, "/vms/120": {"VM.Config.Options": 1}},
+        {"/vms": {"VM.Audit": 1}, "/vms/120": {}},
+    ],
+)
+def test_partial_visibility_is_refused(fake, certs, permissions):
+    fake.permissions = permissions
+    with pytest.raises(mod.WorkerError):
+        mod.require_full_visibility(make_api(fake, certs))
+
+
+def test_visibility_map_not_an_object_is_refused(fake, certs):
+    fake.permissions = []
+    with pytest.raises(mod.WorkerError):
+        mod.require_full_visibility(make_api(fake, certs))
+
+
+# --- Guest listing and identity ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"data": "not a list"},
+        {"data": {}},
+        {"data": [{"vmid": "x", "status": "stopped"}]},
+        {"data": [{"vmid": 120, "status": "stopped", "maxmem": "lots"}]},
+    ],
+)
+def test_malformed_guest_list_is_refused(fake, certs, body):
+    fake.errors[("GET", f"/api2/json/nodes/{fake.node}/qemu")] = {
+        "status": 200,
+        "body": body,
+    }
+    with pytest.raises(mod.WorkerError):
+        mod.list_guests(make_api(fake, certs), fake.node)
+
+
+def test_duplicate_guest_vmid_is_refused(fake, certs):
+    fake.add_guest(VMID)
+    fake.guests["lxc"][VMID] = {
+        "vmid": str(VMID),
+        "name": "duplicate",
+        "status": "stopped",
+        "tags": "",
+        "maxmem": MIB,
+    }
+    with pytest.raises(mod.WorkerError):
+        mod.list_guests(make_api(fake, certs), fake.node)
+
+
+@pytest.mark.parametrize("status", [None, 1, ["running"]])
+def test_guest_without_a_status_string_is_refused(fake, certs, status):
+    fake.add_guest()
+    fake.guests["qemu"][VMID]["status"] = status
+    if status is None:
+        del fake.guests["qemu"][VMID]["status"]
+    with pytest.raises(mod.WorkerError):
+        mod.list_guests(make_api(fake, certs), fake.node)
+
+
+def test_guest_list_parses_vmid_tags_and_missing_name(fake, certs):
+    fake.add_guest(VMID, tags="orca-worker;other one", include_maxmem=False)
+    del fake.guests["qemu"][VMID]["name"]
+    guests = mod.list_guests(make_api(fake, certs), fake.node)
+    assert len(guests) == 1
+    assert guests[0].vmid == VMID
+    assert guests[0].name == ""
+    assert guests[0].tags == ("orca-worker", "other", "one")
+    assert guests[0].maxmem is None
+
+
+ACTION_NAMES = ["provision", "start", "destroy"]
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+@pytest.mark.parametrize(
+    "permissions",
+    [{}, {"/vms": {"VM.Audit": 1}, "/vms/121": {}}],
+)
+def test_visibility_refusal_blocks_every_action(fake, certs, action, permissions):
+    fake.add_guest()
+    fake.permissions = permissions
+    with pytest.raises(mod.WorkerError):
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+@pytest.mark.parametrize("vmid", sorted(mod.E2E_VMIDS) + [99])
+def test_e2e_and_low_vmids_are_refused_before_any_request(fake, certs, action, vmid):
+    settings = make_settings(fake, vmid=vmid)
+    with pytest.raises(mod.WorkerError) as info:
+        call_action(action, make_api(fake, certs), settings)
+    assert str(vmid) in str(info.value)
+    assert fake.log == []
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+def test_name_mismatch_is_refused(fake, certs, action):
+    fake.add_guest(config=good_config(name="another-vm"))
+    with pytest.raises(mod.WorkerError):
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+def test_tag_mismatch_is_refused(fake, certs, action):
+    fake.add_guest(config=good_config(tags="another-tag"))
+    with pytest.raises(mod.WorkerError):
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+def test_worker_identity_under_another_vmid_is_refused(fake, certs, action):
+    fake.add_guest(121, name=NAME, tags="orca-worker", config=good_config())
+    with pytest.raises(mod.WorkerError):
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+def test_container_with_the_worker_vmid_is_refused(fake, certs, action):
+    fake.add_guest(VMID, kind="lxc", name="a-container", tags="")
+    with pytest.raises(mod.WorkerError):
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+def test_locked_worker_vm_is_refused(fake, certs, action):
+    fake.add_guest(config=good_config(lock="create"))
+    with pytest.raises(mod.WorkerError) as info:
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert "create" in str(info.value)
+    assert writes(fake) == []
+
+
+def test_module_e2e_vmids_match_e2e_vars():
+    definitions = yaml.safe_load(E2E_VARS.read_text())
+    assert set(mod.E2E_VMIDS) == set(definitions["e2e_allowed_vmids"])
+
+
+# --- Provision --------------------------------------------------------------
+
+
+def expected_create_form():
+    return {
+        "vmid": str(VMID),
+        "name": NAME,
+        "tags": "orca-worker",
+        "onboot": "1",
+        "cores": "4",
+        "cpu": "host",
+        "memory": "8192",
+        "balloon": "0",
+        "scsihw": "virtio-scsi-single",
+        "scsi0": f"{STORAGE}:0,import-from={IMAGE_VOLID}",
+        "ide2": f"{STORAGE}:cloudinit",
+        "boot": "order=scsi0",
+        "net0": f"virtio,bridge={BRIDGE}",
+        "ostype": "l26",
+        "serial0": "socket",
+        "ciuser": CI_USER,
+        "sshkeys": urllib.parse.quote(SSH_KEY, safe=""),
+        "ipconfig0": f"ip={CIDR},gw={GATEWAY}",
+        "nameserver": NAMESERVER,
+        "ciupgrade": "0",
+    }
+
+
+def test_create_sends_the_exact_form(fake, certs):
+    result = mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert result["changed"] is True
+    creates = [
+        entry
+        for entry in writes(fake)
+        if entry.method == "POST" and entry.path == "/api2/json/nodes/pve-test/qemu"
+    ]
+    assert len(creates) == 1
+    assert creates[0].form == expected_create_form()
+    assert "start" not in creates[0].form
+    assert all("download-url" not in entry.path for entry in fake.log)
+
+
+def test_unchanged_rerun_reports_no_change(fake, certs):
+    fake.add_guest()
+    result = mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert result["changed"] is False
+    assert writes(fake) == []
+
+
+def test_missing_image_is_refused(fake, certs):
+    fake.storage_content[IMAGE_STORAGE] = []
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert IMAGE_VOLID in str(info.value)
+    assert writes(fake) == []
+
+
+def test_wrong_image_size_is_refused(fake, certs):
+    fake.storage_content[IMAGE_STORAGE][0]["size"] = IMAGE_SIZE + 1
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert str(IMAGE_SIZE) in str(info.value)
+    assert writes(fake) == []
+
+
+def test_duplicate_image_row_is_refused(fake, certs):
+    fake.storage_content[IMAGE_STORAGE].append(dict(fake.storage_content[IMAGE_STORAGE][0]))
+    with pytest.raises(mod.WorkerError):
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert writes(fake) == []
+
+
+def test_storage_without_import_content_is_refused(fake, certs):
+    fake.storage_status[IMAGE_STORAGE] = {"content": "images,iso"}
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert IMAGE_STORAGE in str(info.value)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("exitstatus", ["1", "WARNINGS: 1"])
+def test_failed_create_task_is_reported(fake, certs, exitstatus):
+    fake.next_task_states = [[{"status": "stopped", "exitstatus": exitstatus}]]
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "UPID:" in str(info.value)
+    assert not [entry for entry in writes(fake) if entry.method == "DELETE"]
+
+
+def test_task_timeout_is_reported_and_nothing_is_deleted(fake, certs):
+    fake.next_task_states = [[{"status": "running", "exitstatus": None}]]
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "UPID:" in str(info.value)
+    assert "left as is" in str(info.value)
+    assert len([entry for entry in writes(fake) if entry.method == "POST"]) == 1
+    assert not [entry for entry in writes(fake) if entry.method == "DELETE"]
+
+
+def test_task_polling_error_is_reported(fake, certs):
+    fake.next_task_states = [
+        [{"__http__": {"status": 500, "body": "task status unreadable"}}]
+    ]
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "UPID:" in str(info.value)
+    assert "left as is" in str(info.value)
+    assert not [entry for entry in writes(fake) if entry.method == "DELETE"]
+
+
+def test_create_request_error_is_reported(fake, certs):
+    fake.errors[("POST", f"/api2/json/nodes/{fake.node}/qemu")] = {
+        "status": 500,
+        "body": "create refused",
+    }
+    with pytest.raises(mod.WorkerError):
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert not [entry for entry in writes(fake) if entry.method == "DELETE"]
+
+
+def test_interrupted_create_with_a_lock_is_never_replaced(fake, certs):
+    fake.add_guest(config=good_config(lock="create"))
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "interrupted" in str(info.value)
+    assert not [entry for entry in writes(fake) if entry.method in ("POST", "DELETE")]
+
+
+@pytest.mark.parametrize("missing", ["scsi0", "ide2"])
+def test_interrupted_create_without_required_devices_is_never_replaced(fake, certs, missing):
+    config = good_config()
+    config.pop(missing)
+    fake.add_guest(config=config)
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert missing in str(info.value)
+    assert not [entry for entry in writes(fake) if entry.method in ("POST", "DELETE")]
+
+
+# --- Drift ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "key,bad,expected",
+    [
+        ("cores", 2, "4"),
+        ("cpu", "kvm64", "host"),
+        ("memory", 4096, "8192"),
+        ("balloon", 1, "0"),
+        ("onboot", 0, "1"),
+        ("ciuser", "someone", CI_USER),
+        (
+            "sshkeys",
+            urllib.parse.quote("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKey other@example", safe=""),
+            urllib.parse.quote(SSH_KEY, safe=""),
+        ),
+        ("ipconfig0", "ip=198.51.100.5/24,gw=198.51.100.1", f"ip={CIDR},gw={GATEWAY}"),
+        ("nameserver", "198.51.100.53", NAMESERVER),
+        ("ciupgrade", 1, "0"),
+    ],
+)
+def test_fixable_drift_is_classified(fake, key, bad, expected):
+    settings = make_settings(fake)
+    fixes, grow, errors = mod.drift(settings, good_config(**{key: bad}), True)
+    assert fixes == {key: expected}
+    assert grow is False
+    assert errors == []
+
+
+def test_equivalent_spellings_are_not_drift(fake):
+    settings = make_settings(fake)
+    config = good_config(
+        cpu="cputype=host",
+        memory="current=8192",
+        sshkeys=SSH_KEY,
+        scsi0=f"{STORAGE}:vm-{VMID}-disk-0,size=61440M",
+    )
+    assert mod.drift(settings, config, True) == ({}, False, [])
+
+
+def test_smaller_disk_is_grown(fake):
+    settings = make_settings(fake)
+    config = good_config(scsi0=f"{STORAGE}:vm-{VMID}-disk-0,size=32G")
+    assert mod.drift(settings, config, True) == ({}, True, [])
+
+
+def test_grow_after_interrupted_resize(fake, certs):
+    fake.add_guest(config=good_config(scsi0=f"{STORAGE}:vm-{VMID}-disk-0,size=32G"))
+    result = mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert result["changed"] is True
+    resizes = [entry for entry in writes(fake) if entry.path.endswith("/resize")]
+    assert len(resizes) == 1
+    assert resizes[0].form == {"disk": "scsi0", "size": "60G"}
+    assert "size=60G" in fake.configs["qemu"][VMID]["scsi0"]
+
+
+def test_fixable_drift_while_running_is_refused(fake, certs):
+    fake.add_guest(status="running", config=good_config(cores=2))
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "cores" in str(info.value)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize(
+    "key,bad,expected",
+    [
+        ("scsi0", None, "scsi0"),
+        ("scsi0", f"other:vm-{VMID}-disk-0,size=60G", "scsi0"),
+        ("scsi0", f"{STORAGE}:vm-{VMID}-disk-0,size=61G", "scsi0"),
+        ("scsi0", f"{STORAGE}:vm-{VMID}-disk-0,size=hugeG", "scsi0"),
+        ("ide2", f"{STORAGE}:iso/other.iso,media=cdrom", "ide2"),
+        ("ide2", f"other:vm-{VMID}-cloudinit", "ide2"),
+        ("net0", None, "net0"),
+        ("net0", "e1000=AA:BB:CC:DD:EE:01,bridge=vmbr0", "net0"),
+        ("net0", "virtio=AA:BB:CC:DD:EE:01,bridge=vmbr1", "net0"),
+        ("boot", "order=ide2", "boot"),
+        ("scsihw", "virtio-scsi-pci", "scsihw"),
+        ("sockets", 2, "sockets"),
+        ("serial0", "/dev/ttyS0", "serial0"),
+        ("scsi1", "local-lvm:vm-120-disk-1,size=1G", "scsi1"),
+        ("net1", "virtio=AA:BB:CC:DD:EE:02,bridge=vmbr0", "net1"),
+        ("unused0", "local-lvm:vm-120-disk-2", "unused0"),
+        ("cicustom", "user=local:snippets/cloud.yml", "cicustom"),
+        ("args", "-serial mon:stdio", "args"),
+        ("hookscript", "local:snippets/hook.sh", "hookscript"),
+        ("template", 1, "template"),
+    ],
+)
+def test_unfixable_drift_is_an_error(fake, certs, key, bad, expected):
+    settings = make_settings(fake)
+    fixes, grow, errors = mod.drift(settings, good_config(**{key: bad}), True)
+    assert expected in errors
+    assert fixes == {}
+    assert grow is False
+    fake.add_guest(config=good_config(**{key: bad}))
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), settings, 0, 0)
+    assert expected in str(info.value)
+    assert writes(fake) == []
+
+
+def test_mixed_fixable_and_unfixable_drift_changes_nothing(fake, certs):
+    fake.add_guest(
+        config=good_config(cores=2, scsi1="local-lvm:vm-120-disk-1,size=1G")
+    )
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "cores" in str(info.value)
+    assert "scsi1" in str(info.value)
+    assert writes(fake) == []
+
+
+def test_drift_that_survives_the_update_is_an_error(fake, certs):
+    fake.add_guest(config=good_config(cores=2))
+    fake.apply_config_updates = False
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "cores" in str(info.value)
+    puts = [entry for entry in writes(fake) if entry.method == "PUT"]
+    assert len(puts) == 1
+    assert not [entry for entry in writes(fake) if entry.method == "DELETE"]
+
+
+# --- Start ------------------------------------------------------------------
+
+
+def test_start_succeeds(fake, certs):
+    fake.add_guest()
+    result = mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert result["changed"] is True
+    starts = [
+        entry
+        for entry in writes(fake)
+        if entry.method == "POST" and entry.path.endswith("/status/start")
+    ]
+    assert len(starts) == 1
+
+
+def test_start_of_a_missing_vm_is_refused(fake, certs):
+    with pytest.raises(mod.WorkerError):
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert writes(fake) == []
+
+
+def test_start_of_a_running_vm_reports_no_change(fake, certs):
+    fake.add_guest(status="running")
+    result = mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert result["changed"] is False
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("status", ["paused", "suspended"])
+def test_start_of_an_unexpected_status_is_refused(fake, certs, status):
+    fake.add_guest(status=status)
+    with pytest.raises(mod.WorkerError):
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert writes(fake) == []
+
+
+def test_start_with_drift_is_refused(fake, certs):
+    fake.add_guest(config=good_config(cores=2))
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "cores" in str(info.value)
+    assert writes(fake) == []
+
+
+def test_memory_exactly_at_the_ceiling_is_allowed(fake, certs):
+    fake.add_guest()
+    fake.add_guest(121, status="running", name="other", tags="", maxmem=5120 * MIB, config={"onboot": 0})
+    result = mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert result["changed"] is True
+
+
+def test_memory_one_byte_over_the_ceiling_is_refused(fake, certs):
+    fake.add_guest()
+    fake.add_guest(
+        121, status="running", name="other", tags="", maxmem=5120 * MIB + 1,
+        config={"onboot": 0},
+    )
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "13312" in str(info.value)
+    assert writes(fake) == []
+
+
+def test_running_container_is_counted(fake, certs):
+    fake.add_guest()
+    fake.add_guest(
+        130, kind="lxc", name="a-container", tags="", status="running",
+        maxmem=5120 * MIB + 1,
+    )
+    with pytest.raises(mod.WorkerError):
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert writes(fake) == []
+
+
+def test_paused_guest_is_counted(fake, certs):
+    fake.add_guest()
+    fake.add_guest(
+        121, status="paused", name="other", tags="", maxmem=8192 * MIB,
+        config={"onboot": 0},
+    )
+    with pytest.raises(mod.WorkerError):
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert writes(fake) == []
+
+
+def test_stopped_guests_are_not_counted(fake, certs):
+    fake.add_guest()
+    fake.add_guest(
+        121, status="stopped", name="other", tags="", maxmem=999 * 1024 * MIB,
+        config={"onboot": 0},
+    )
+    assert mod.start(make_api(fake, certs), make_settings(fake), 0, 0)["changed"] is True
+
+
+@pytest.mark.parametrize("vmid,status", [(9901, "running"), (9902, "paused")])
+def test_running_e2e_guest_blocks_the_start(fake, certs, vmid, status):
+    fake.add_guest()
+    fake.add_guest(vmid, name="e2e", tags="", status=status, maxmem=512 * MIB,
+                   config={"onboot": 0})
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert str(vmid) in str(info.value)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("kind", ["qemu", "lxc"])
+def test_another_guest_with_onboot_blocks_the_start(fake, certs, kind):
+    fake.add_guest()
+    fake.add_guest(121, kind=kind, name="other", tags="", maxmem=512 * MIB,
+                   config={"onboot": "1"})
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "121" in str(info.value)
+    assert writes(fake) == []
+
+
+def test_unreadable_guest_config_blocks_the_start(fake, certs):
+    fake.add_guest()
+    fake.add_guest(121, name="other", tags="", maxmem=512 * MIB, config={"onboot": 0})
+    fake.errors[("GET", f"/api2/json/nodes/{fake.node}/qemu/121/config")] = {
+        "status": 500,
+        "body": "config unreadable",
+    }
+    with pytest.raises(mod.WorkerError):
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert writes(fake) == []
+
+
+def test_missing_maxmem_blocks_the_start(fake, certs):
+    fake.add_guest()
+    fake.add_guest(
+        121, status="running", name="other", tags="", include_maxmem=False,
+        config={"onboot": 0},
+    )
+    with pytest.raises(mod.WorkerError):
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert writes(fake) == []
+
+
+def test_partial_guest_list_blocks_the_start(fake, certs):
+    fake.add_guest()
+    fake.add_guest(121, name="other", tags="", maxmem=512 * MIB, config={"onboot": 0})
+    fake.permissions = {"/vms": {"VM.Audit": 1}, "/vms/121": {}}
+    with pytest.raises(mod.WorkerError):
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert writes(fake) == []
+
+
+def test_failed_start_task_is_reported(fake, certs):
+    fake.add_guest()
+    fake.next_task_states = [[{"status": "stopped", "exitstatus": "1"}]]
+    with pytest.raises(mod.WorkerError):
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert not [entry for entry in writes(fake) if entry.method == "DELETE"]
+
+
+# --- Destroy ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("confirm", ["", "wrong-name", NAME.upper()])
+def test_destroy_without_the_exact_confirmation_is_refused(fake, certs, confirm):
+    fake.add_guest()
+    with pytest.raises(mod.WorkerError):
+        mod.destroy(make_api(fake, certs), make_settings(fake), confirm, 0, 0)
+    assert fake.log == []
+
+
+@pytest.mark.parametrize("overrides", [{"name": "another-vm"}, {"tags": "another-tag"}])
+def test_destroy_of_a_mismatched_vm_is_refused(fake, certs, overrides):
+    fake.add_guest(config=good_config(**overrides))
+    with pytest.raises(mod.WorkerError):
+        mod.destroy(make_api(fake, certs), make_settings(fake), NAME, 0, 0)
+    assert writes(fake) == []
+
+
+def test_destroy_of_an_e2e_vmid_is_refused(fake, certs):
+    settings = make_settings(fake, vmid=9903)
+    with pytest.raises(mod.WorkerError):
+        mod.destroy(make_api(fake, certs), settings, NAME, 0, 0)
+    assert fake.log == []
+
+
+def test_destroy_of_a_running_vm_is_refused(fake, certs):
+    fake.add_guest(status="running")
+    with pytest.raises(mod.WorkerError):
+        mod.destroy(make_api(fake, certs), make_settings(fake), NAME, 0, 0)
+    assert writes(fake) == []
+
+
+def test_destroy_of_an_absent_vm_reports_no_change(fake, certs):
+    result = mod.destroy(make_api(fake, certs), make_settings(fake), NAME, 0, 0)
+    assert result["changed"] is False
+    assert writes(fake) == []
+
+
+def test_destroy_sends_exactly_one_delete_for_the_worker(fake, certs):
+    fake.add_guest()
+    result = mod.destroy(make_api(fake, certs), make_settings(fake), NAME, 0, 0)
+    assert result["changed"] is True
+    deletes = [entry for entry in writes(fake) if entry.method == "DELETE"]
+    assert len(deletes) == 1
+    assert deletes[0].path == f"/api2/json/nodes/{fake.node}/qemu/{VMID}"
+    assert deletes[0].form == {"purge": "1", "destroy-unreferenced-disks": "0"}
+
+
+def test_failed_destroy_task_is_reported(fake, certs):
+    fake.add_guest()
+    fake.next_task_states = [[{"status": "stopped", "exitstatus": "1"}]]
+    with pytest.raises(mod.WorkerError):
+        mod.destroy(make_api(fake, certs), make_settings(fake), NAME, 0, 0)
+    deletes = [entry for entry in writes(fake) if entry.method == "DELETE"]
+    assert len(deletes) == 1
+
+
+# --- Secrecy through main() -------------------------------------------------
+
+
+def run_main(args):
+    with patch_module_args(args):
+        with pytest.raises(SystemExit) as info:
+            mod.main()
+    return info.value.code
+
+
+def main_output(capsys):
+    captured = capsys.readouterr()
+    assert_no_secret(captured.out + captured.err)
+    return captured.out, captured.err
+
+
+def assert_no_secret(text):
+    forms = {
+        TOKEN_SECRET,
+        urllib.parse.quote(TOKEN_SECRET, safe=""),
+        urllib.parse.quote_plus(TOKEN_SECRET),
+    }
+    for form in forms:
+        assert form not in text
+
+
+def test_main_success_reports_change_and_hides_the_secret(fake, certs, capsys):
+    code = run_main(module_args(fake, certs))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code == 0
+    assert payload["changed"] is True
+    assert TOKEN_SECRET not in out and TOKEN_SECRET not in err
+    code = run_main(module_args(fake, certs))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code == 0
+    assert payload["changed"] is False
+    assert TOKEN_SECRET not in out and TOKEN_SECRET not in err
+
+
+def test_main_refusal_hides_the_secret(fake, certs, capsys):
+    code = run_main(module_args(fake, certs, vmid=9901))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert TOKEN_SECRET not in out and TOKEN_SECRET not in err
+    assert fake.log == []
+
+
+def test_main_tls_failure_hides_the_secret(fake, certs, capsys):
+    code = run_main(module_args(fake, certs, ca_file=str(certs.other_ca)))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert TOKEN_SECRET not in out and TOKEN_SECRET not in err
+
+
+def test_main_401_echo_hides_the_secret(fake, certs, capsys):
+    quoted = urllib.parse.quote(TOKEN_SECRET, safe="")
+    fake.default_error = {
+        "status": 401,
+        "reason": f"denied {TOKEN_SECRET}",
+        "body": f"token {TOKEN_SECRET} or {quoted}",
+    }
+    code = run_main(module_args(fake, certs))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert TOKEN_SECRET not in out and TOKEN_SECRET not in err
+    assert quoted not in out and quoted not in err
+
+
+def test_main_malformed_secret_hides_the_secret(fake, certs, capsys):
+    code = run_main(module_args(fake, certs, token_secret="bad\nsecret"))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert "bad\nsecret" not in out and "bad\nsecret" not in err
+    assert fake.log == []
+
+
+def test_main_bad_argument_hides_the_secret(fake, certs, capsys):
+    code = run_main(module_args(fake, certs, action="reboot"))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert TOKEN_SECRET not in out and TOKEN_SECRET not in err
+
+
+# --- Ansible files ----------------------------------------------------------
+
+
+def load_yaml(path):
+    return yaml.safe_load(Path(path).read_text())
+
+
+def test_worker_playbook_shape():
+    playbook = load_yaml(WORKER_PLAYBOOK)
+    assert isinstance(playbook, list) and len(playbook) == 1
+    play = playbook[0]
+    assert play["name"]
+    assert play["hosts"] == "localhost"
+    assert play["connection"] == "local"
+    assert play["gather_facts"] is False
+    assert play["roles"] == [{"role": "worker_vm"}]
+    pre_tasks = play["pre_tasks"]
+    assert len(pre_tasks) == 1
+    assert pre_tasks[0]["name"]
+    assertion = pre_tasks[0]["ansible.builtin.assert"]
+    conditions = assertion["that"]
+    assert isinstance(conditions, list)
+    assert "worker_action is defined" in conditions
+    match = re.search(r"\[([^\]]*)\]", conditions[1])
+    allowed = ast.literal_eval(f"[{match.group(1)}]")
+    assert set(allowed) == {"provision", "start", "destroy"}
+
+
+def test_role_defaults_read_the_gitignored_env_file():
+    defaults = load_yaml(ROLE_DEFAULTS)
+    assert defaults["worker_vm_env_file"] == "{{ playbook_dir }}/../config/worker.env"
+    keys = {
+        "worker_vm_api_url": "WORKER_PVE_API_URL",
+        "worker_vm_ca_file": "WORKER_PVE_CA_FILE",
+        "worker_vm_token_id": "WORKER_PVE_TOKEN_ID",
+        "worker_vm_node": "WORKER_NODE",
+        "worker_vm_vmid": "WORKER_VMID",
+        "worker_vm_name": "WORKER_NAME",
+        "worker_vm_storage": "WORKER_STORAGE",
+        "worker_vm_bridge": "WORKER_BRIDGE",
+        "worker_vm_image_volid": "WORKER_IMAGE_VOLID",
+        "worker_vm_image_size": "WORKER_IMAGE_SIZE",
+        "worker_vm_ci_user": "WORKER_CI_USER",
+        "worker_vm_ssh_key": "WORKER_SSH_KEY",
+        "worker_vm_ipv4_cidr": "WORKER_IPV4_CIDR",
+        "worker_vm_gateway": "WORKER_GATEWAY",
+        "worker_vm_nameserver": "WORKER_NAMESERVER",
+    }
+    for variable, env_key in keys.items():
+        value = defaults[variable]
+        assert "lookup('ansible.builtin.ini'" in value
+        assert env_key in value
+        assert "worker_vm_env_file" in value
+    assert (
+        "lookup('ansible.builtin.env', 'WORKER_PVE_TOKEN_SECRET')"
+        in defaults["worker_vm_token_secret"]
+    )
+    assert "worker_confirm | default('')" in defaults["worker_vm_confirm"]
+
+
+def test_role_task_passes_every_required_module_argument():
+    tasks = load_yaml(ROLE_TASKS)
+    assert isinstance(tasks, list) and len(tasks) == 1
+    task = tasks[0]
+    assert task["name"]
+    arguments = task["pve_worker_vm"]
+    expected = {
+        "action",
+        "api_url",
+        "ca_file",
+        "token_id",
+        "token_secret",
+        "node",
+        "vmid",
+        "name",
+        "storage",
+        "bridge",
+        "image_volid",
+        "image_size",
+        "ci_user",
+        "ssh_key",
+        "ipv4_cidr",
+        "gateway",
+        "nameserver",
+        "confirm",
+    }
+    assert set(arguments) == expected
+    assert "poll_interval" not in arguments
+    assert "task_timeout" not in arguments
+    assert arguments["token_secret"] == "{{ worker_vm_token_secret }}"
+    assert arguments["action"] == "{{ worker_action }}"
+
+
+def test_no_ansible_file_weakens_tls():
+    for path in (WORKER_PLAYBOOK, ROLE_DEFAULTS, ROLE_TASKS):
+        assert "validate_certs" not in Path(path).read_text()

@@ -1,0 +1,817 @@
+#!/usr/bin/python
+# -*- coding: utf-8 -*-
+"""Provision, start or destroy the single operator worker VM on Proxmox VE.
+
+The module talks to the Proxmox API with the standard library only. TLS is always
+verified against the CA file at ``ca_file``: the SSL context keeps hostname checking
+and ``CERT_REQUIRED``, redirects are never followed and no proxy is consulted. The API
+token secret comes from the play's environment lookup, is ``no_log`` and is redacted
+from every error this module reports.
+
+Every action first proves that the token can see every guest, then finds the worker VM
+by VMID, name and the ``orca-worker`` tag. An existing VM is only changed when the
+identity matches; unsafe drift is an error. A create only uses an operator-staged
+image on import-capable storage and never downloads anything.
+"""
+
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import json
+import re
+import ssl
+import time
+import urllib.parse
+from dataclasses import dataclass
+from typing import Any
+
+from ansible.module_utils.basic import AnsibleModule
+
+CORES = 4
+MEMORY_MIB = 8192
+DISK_GIB = 60
+CEILING_MIB = 13312
+TAG = "orca-worker"
+E2E_VMIDS = frozenset({9901, 9902, 9903})
+
+MIB = 1024 * 1024
+GIB = 1024 * MIB
+
+VOLID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]*:import/[A-Za-z0-9._+-]+\.(?:qcow2|raw)$")
+NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+STORAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,62}$")
+BRIDGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,62}$")
+CIUSER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
+SSH_KEY_RE = re.compile(r"^(?:ssh|ecdsa|sk)-[A-Za-z0-9@._+-]+ [A-Za-z0-9+/=]+(?: [^\r\n]*)?$")
+DEVICE_KEY_RE = re.compile(
+    r"^(?:scsi|virtio|sata|ide|net|hostpci|usb|unused|efidisk|tpmstate|serial|parallel)\d+$"
+)
+ALLOWED_DEVICE_KEYS = frozenset({"scsi0", "ide2", "net0", "serial0"})
+FORBIDDEN_KEYS = ("cicustom", "args", "hookscript", "template")
+SIZE_UNITS = {"M": MIB, "G": GIB, "T": 1024 * GIB}
+
+
+class WorkerError(Exception):
+    """A refusal or failure that is safe to report to the operator."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    """The operator-declared worker VM configuration."""
+
+    node: str
+    vmid: int
+    name: str
+    storage: str
+    bridge: str
+    image_volid: str
+    image_size: int
+    ci_user: str
+    ssh_key: str
+    ipv4_cidr: str
+    gateway: str
+    nameserver: str
+
+
+@dataclass(frozen=True)
+class Guest:
+    """One guest row from the node's qemu or lxc list."""
+
+    vmid: int
+    kind: str
+    name: str
+    tags: tuple[str, ...]
+    status: str
+    maxmem: int | None
+
+
+class Api:
+    """A small Proxmox API client that verifies TLS and never leaks the token."""
+
+    def __init__(
+        self,
+        url: str,
+        ca_file: str,
+        token_id: str,
+        token_secret: str,
+        timeout: float = 30,
+    ) -> None:
+        self.host, self.port, self.prefix = self._parse_url(url)
+        self.ca_file = ca_file
+        self.token_id = token_id
+        self.token_secret = token_secret
+        self.timeout = timeout
+        forms = {
+            token_secret,
+            urllib.parse.quote(token_secret, safe=""),
+            urllib.parse.quote_plus(token_secret),
+        }
+        self._secret_forms = sorted((form for form in forms if form), key=len, reverse=True)
+
+    @staticmethod
+    def _parse_url(url: str) -> tuple[str, int | None, str]:
+        try:
+            parts = urllib.parse.urlsplit(url)
+        except ValueError:
+            raise WorkerError("api_url is not a valid URL") from None
+        if parts.scheme != "https":
+            raise WorkerError("api_url must use https")
+        if parts.username is not None or parts.password is not None:
+            raise WorkerError("api_url must not contain user information")
+        if parts.query or parts.fragment or "?" in url or "#" in url:
+            raise WorkerError("api_url must not contain a query or fragment")
+        if not parts.hostname:
+            raise WorkerError("api_url must name a host")
+        try:
+            port = parts.port
+        except ValueError:
+            raise WorkerError("api_url has an invalid port") from None
+        return parts.hostname, port, parts.path.rstrip("/")
+
+    def _redact(self, text: str) -> str:
+        for form in self._secret_forms:
+            text = text.replace(form, "<redacted>")
+        return text
+
+    def request(self, method: str, path: str, params: dict[str, Any] | None = None) -> Any:
+        """Run one API request and return the JSON ``data`` value."""
+        method = method.upper()
+        if method not in ("GET", "POST", "PUT", "DELETE"):
+            raise WorkerError(f"unsupported HTTP method {method!r}")
+        if not path.startswith("/"):
+            raise WorkerError(f"invalid API path {path!r}")
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"PVEAPIToken={self.token_id}={self.token_secret}",
+        }
+        target = f"{self.prefix}/api2/json{path}"
+        body = None
+        if params:
+            encoded = urllib.parse.urlencode(params, doseq=True)
+            if method in ("GET", "DELETE"):
+                target = f"{target}?{encoded}"
+            else:
+                body = encoded.encode()
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+        connection = None
+        status = 0
+        reason = ""
+        text = ""
+        try:
+            context = ssl.create_default_context(cafile=self.ca_file)
+            connection = http.client.HTTPSConnection(
+                self.host, self.port, timeout=self.timeout, context=context
+            )
+            connection.request(method, target, body=body, headers=headers)
+            response = connection.getresponse()
+            status = response.status
+            reason = response.reason or ""
+            text = response.read().decode("utf-8", "replace")
+        except ValueError:
+            raise WorkerError(
+                f"{method} {path} was refused by the HTTP client: invalid request value"
+            ) from None
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            raise WorkerError(
+                self._redact(f"{method} {path} failed: {type(exc).__name__}: {exc}")
+            ) from None
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+
+        if status != 200:
+            detail = self._redact(f"{method} {path} returned HTTP {status} {reason[:300]}: {text[:300]}")
+            raise WorkerError(detail)
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            raise WorkerError(
+                self._redact(
+                    f"{method} {path} returned HTTP {status} {reason[:300]} "
+                    f"with invalid JSON: {text[:300]}"
+                )
+            ) from None
+        if not isinstance(payload, dict) or "data" not in payload:
+            raise WorkerError(
+                self._redact(
+                    f"{method} {path} returned HTTP {status} {reason[:300]} "
+                    f"without a data object: {text[:300]}"
+                )
+            )
+        return payload["data"]
+
+
+def validate_settings(settings: Settings) -> None:
+    """Reject values that could inject comma-separated Proxmox options."""
+    for label, value, pattern in (
+        ("node", settings.node, NODE_RE),
+        ("name", settings.name, NAME_RE),
+        ("storage", settings.storage, STORAGE_RE),
+        ("bridge", settings.bridge, BRIDGE_RE),
+        ("ci_user", settings.ci_user, CIUSER_RE),
+    ):
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            raise WorkerError(f"{label} {value!r} is not a safe worker VM value")
+    if not VOLID_RE.fullmatch(settings.image_volid or ""):
+        raise WorkerError(f"image_volid {settings.image_volid!r} is not an import volume name")
+    if isinstance(settings.image_size, bool) or not isinstance(settings.image_size, int) or settings.image_size <= 0:
+        raise WorkerError("image_size must be a positive integer number of bytes")
+    if not isinstance(settings.ssh_key, str) or not SSH_KEY_RE.fullmatch(settings.ssh_key):
+        raise WorkerError("ssh_key must be one line of a supported public key")
+    try:
+        ipaddress.IPv4Interface(settings.ipv4_cidr)
+    except ValueError:
+        raise WorkerError(f"ipv4_cidr {settings.ipv4_cidr!r} is not a valid IPv4 interface") from None
+    for label, value in (("gateway", settings.gateway), ("nameserver", settings.nameserver)):
+        try:
+            ipaddress.IPv4Address(value)
+        except ValueError:
+            raise WorkerError(f"{label} {value!r} is not a valid IPv4 address") from None
+
+
+def validate_vmid(vmid: int) -> None:
+    """Refuse the e2e VMIDs and the reserved low range before any API call."""
+    if isinstance(vmid, bool) or not isinstance(vmid, int):
+        raise WorkerError("vmid must be an integer")
+    if vmid in E2E_VMIDS:
+        raise WorkerError(f"refusing to touch e2e VMID {vmid}")
+    if vmid < 100:
+        raise WorkerError(f"refusing to touch reserved VMID {vmid}")
+
+
+def require_full_visibility(api: Api) -> None:
+    """Refuse unless the token can audit every VM path it reports."""
+    data = api.request("GET", "/access/permissions")
+    if not isinstance(data, dict):
+        raise WorkerError("the token permission map is not an object")
+    vms = data.get("/vms")
+    if not isinstance(vms, dict) or vms.get("VM.Audit") != 1:
+        raise WorkerError("the token cannot audit every VM: /vms lacks propagating VM.Audit")
+    for path, privileges in data.items():
+        if not isinstance(path, str):
+            raise WorkerError("the token permission map has a non-string path")
+        if path.startswith("/vms/") and (
+            not isinstance(privileges, dict) or privileges.get("VM.Audit") != 1
+        ):
+            raise WorkerError(f"the token cannot audit every VM: {path} lacks propagating VM.Audit")
+
+
+def split_tags(value: Any) -> tuple[str, ...]:
+    """Split a Proxmox tag string on semicolons, commas and spaces."""
+    if value is None:
+        return ()
+    if not isinstance(value, str):
+        raise WorkerError("a tag list is not a string")
+    return tuple(part for part in re.split(r"[;, ]+", value.strip()) if part)
+
+
+def list_guests(api: Api, node: str) -> list[Guest]:
+    """Return every VM and container the token can list on the node."""
+    guests: list[Guest] = []
+    seen: set[int] = set()
+    for kind in ("qemu", "lxc"):
+        rows = api.request("GET", f"/nodes/{node}/{kind}")
+        if not isinstance(rows, list):
+            raise WorkerError(f"the {kind} guest list is not a list")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise WorkerError(f"the {kind} guest list has a malformed row")
+            raw_vmid = row.get("vmid")
+            if isinstance(raw_vmid, bool):
+                raise WorkerError("a guest row has a malformed vmid")
+            if isinstance(raw_vmid, int):
+                vmid = raw_vmid
+            elif isinstance(raw_vmid, str) and raw_vmid.isdigit():
+                vmid = int(raw_vmid)
+            else:
+                raise WorkerError("a guest row has a malformed vmid")
+            status = row.get("status")
+            if not isinstance(status, str):
+                raise WorkerError(f"guest {vmid} has no readable status")
+            name = row.get("name", "")
+            if name is None:
+                name = ""
+            if not isinstance(name, str):
+                raise WorkerError(f"guest {vmid} has a malformed name")
+            tags = split_tags(row.get("tags"))
+            maxmem: int | None = None
+            if "maxmem" in row:
+                raw_maxmem = row["maxmem"]
+                if isinstance(raw_maxmem, bool) or not isinstance(raw_maxmem, int) or raw_maxmem <= 0:
+                    raise WorkerError(f"guest {vmid} has an unreadable maxmem")
+                maxmem = raw_maxmem
+            if vmid in seen:
+                raise WorkerError(f"guest VMID {vmid} is listed more than once")
+            seen.add(vmid)
+            guests.append(Guest(vmid, kind, name, tags, status, maxmem))
+    return guests
+
+
+def find_worker(api: Api, settings: Settings, guests: list[Guest]) -> tuple[Guest, dict] | None:
+    """Return the matching worker guest and its config, or None if it is absent."""
+    mine = [guest for guest in guests if guest.vmid == settings.vmid]
+    for guest in guests:
+        if guest.vmid == settings.vmid:
+            continue
+        if guest.name == settings.name:
+            raise WorkerError(
+                f"VMID {guest.vmid} already uses the worker name {settings.name!r}"
+            )
+        if TAG in guest.tags:
+            raise WorkerError(f"VMID {guest.vmid} already carries the {TAG} tag")
+    if not mine:
+        return None
+    guest = mine[0]
+    if guest.kind != "qemu":
+        raise WorkerError(f"VMID {settings.vmid} is a {guest.kind} container, not a VM")
+    config = api.request("GET", f"/nodes/{settings.node}/qemu/{settings.vmid}/config")
+    if not isinstance(config, dict):
+        raise WorkerError(f"VM {settings.vmid} configuration is not an object")
+    lock = config.get("lock")
+    if lock:
+        raise WorkerError(
+            f"VM {settings.vmid} is locked by {lock!r}: an operation is running or was "
+            "interrupted, and nothing was changed"
+        )
+    if str(config.get("name", "")) != settings.name:
+        raise WorkerError(
+            f"VM {settings.vmid} has name {config.get('name')!r}, not {settings.name!r}"
+        )
+    if TAG not in split_tags(config.get("tags")):
+        raise WorkerError(f"VM {settings.vmid} does not carry the {TAG} tag")
+    return guest, config
+
+
+def _text(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _ssh_matches(value: Any, key: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    return urllib.parse.unquote(value).strip() == key.strip()
+
+
+def _kv(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, str):
+        return None
+    result: dict[str, str] = {}
+    for part in value.split(","):
+        if "=" not in part:
+            continue
+        name, item = part.split("=", 1)
+        result[name.strip()] = item.strip()
+    return result
+
+
+def _ipconfig(settings: Settings) -> str:
+    return f"ip={settings.ipv4_cidr},gw={settings.gateway}"
+
+
+def _disk_size(value: str) -> int | None:
+    for option in value.split(",")[1:]:
+        if option.startswith("size="):
+            match = re.fullmatch(r"(\d+)([GMT])", option[len("size=") :])
+            if not match:
+                return None
+            return int(match.group(1)) * SIZE_UNITS[match.group(2)]
+    return None
+
+
+def drift(settings: Settings, config: dict, stopped: bool) -> tuple[dict[str, str], bool, list[str]]:
+    """Compare a VM config with the desired worker VM and classify the differences."""
+    fixes: dict[str, str] = {}
+    grow = False
+    errors: list[str] = []
+
+    def fix(key: str, matches: bool, value: str) -> None:
+        if not matches:
+            fixes[key] = value
+
+    fix("cores", _text(config.get("cores")) == str(CORES), str(CORES))
+    fix("cpu", _text(config.get("cpu")) in ("host", "cputype=host"), "host")
+    fix(
+        "memory",
+        _text(config.get("memory")) in (str(MEMORY_MIB), f"current={MEMORY_MIB}"),
+        str(MEMORY_MIB),
+    )
+    fix("balloon", _text(config.get("balloon")) == "0", "0")
+    fix("onboot", _text(config.get("onboot")) == "1", "1")
+    fix("ciuser", _text(config.get("ciuser")) == settings.ci_user, settings.ci_user)
+    fix(
+        "sshkeys",
+        _ssh_matches(config.get("sshkeys"), settings.ssh_key),
+        urllib.parse.quote(settings.ssh_key.strip(), safe=""),
+    )
+    fix(
+        "ipconfig0",
+        _kv(config.get("ipconfig0")) == {"ip": settings.ipv4_cidr, "gw": settings.gateway},
+        _ipconfig(settings),
+    )
+    fix("nameserver", _text(config.get("nameserver")) == settings.nameserver, settings.nameserver)
+    fix("ciupgrade", _text(config.get("ciupgrade")) == "0", "0")
+
+    scsi0 = config.get("scsi0")
+    if not isinstance(scsi0, str) or ":" not in scsi0.split(",", 1)[0]:
+        errors.append("scsi0")
+    else:
+        if scsi0.split(",", 1)[0].split(":", 1)[0] != settings.storage:
+            errors.append("scsi0")
+        else:
+            size = _disk_size(scsi0)
+            if size is None or size > DISK_GIB * GIB:
+                errors.append("scsi0")
+            elif size < DISK_GIB * GIB:
+                grow = True
+
+    ide2 = config.get("ide2")
+    volume = ide2.split(",", 1)[0] if isinstance(ide2, str) else ""
+    if not (volume.startswith(f"{settings.storage}:") and "cloudinit" in volume):
+        errors.append("ide2")
+
+    net0 = config.get("net0")
+    net_ok = False
+    if isinstance(net0, str):
+        tokens = net0.split(",")
+        if tokens[0].split("=", 1)[0] == "virtio":
+            net_ok = any(
+                token == f"bridge={settings.bridge}" for token in tokens[1:]
+            )
+    if not net_ok:
+        errors.append("net0")
+
+    if _text(config.get("boot")) != "order=scsi0":
+        errors.append("boot")
+    if _text(config.get("scsihw")) != "virtio-scsi-single":
+        errors.append("scsihw")
+    if "sockets" in config and _text(config.get("sockets")) != "1":
+        errors.append("sockets")
+    if _text(config.get("serial0")) != "socket":
+        errors.append("serial0")
+
+    for key in config:
+        if isinstance(key, str) and DEVICE_KEY_RE.fullmatch(key) and key not in ALLOWED_DEVICE_KEYS:
+            errors.append(key)
+    for key in FORBIDDEN_KEYS:
+        if key in config:
+            errors.append(key)
+
+    if not stopped and (fixes or grow):
+        errors.extend(fixes)
+        if grow:
+            errors.append("scsi0")
+        fixes = {}
+        grow = False
+
+    return fixes, grow, sorted(set(errors))
+
+
+def _drift_message(prefix: str, fixes: dict[str, str], grow: bool, errors: list[str]) -> str:
+    keys = set(errors) | set(fixes)
+    if grow:
+        keys.add("scsi0")
+    return f"{prefix}: " + ", ".join(sorted(keys))
+
+
+def wait_task(api: Api, node: str, upid: Any, poll: float, timeout: float) -> None:
+    """Poll a Proxmox task once every ``poll`` seconds until it stops OK."""
+    if not isinstance(upid, str) or not upid.startswith("UPID:"):
+        raise WorkerError(f"the API did not return a task UPID: {upid!r}")
+    path = f"/nodes/{node}/tasks/{urllib.parse.quote(upid, safe='')}/status"
+    deadline = time.monotonic() + max(float(timeout), 0.0)
+    while True:
+        try:
+            data = api.request("GET", path)
+        except WorkerError as exc:
+            raise WorkerError(f"polling task {upid} failed ({exc}); the VM was left as is") from None
+        if not isinstance(data, dict):
+            raise WorkerError(f"task {upid} returned an unreadable status; the VM was left as is")
+        status = data.get("status")
+        if status == "stopped":
+            exitstatus = data.get("exitstatus")
+            if exitstatus != "OK":
+                raise WorkerError(
+                    f"task {upid} finished with exit status {exitstatus!r}; the VM was left as is"
+                )
+            return
+        if status not in ("queued", "running"):
+            raise WorkerError(
+                f"task {upid} returned unexpected status {status!r}; the VM was left as is"
+            )
+        if time.monotonic() >= deadline:
+            raise WorkerError(f"timed out waiting for task {upid}; the VM was left as is")
+        time.sleep(max(float(poll), 0.0))
+
+
+def _check_image(api: Api, settings: Settings) -> None:
+    image_storage = settings.image_volid.split(":", 1)[0]
+    status = api.request("GET", f"/nodes/{settings.node}/storage/{image_storage}/status")
+    if not isinstance(status, dict):
+        raise WorkerError(f"storage {image_storage} status is not an object")
+    content = status.get("content")
+    if isinstance(content, str):
+        supports_import = "import" in [item.strip() for item in content.split(",")]
+    elif isinstance(content, list):
+        supports_import = "import" in content
+    else:
+        supports_import = False
+    if not supports_import:
+        raise WorkerError(f"storage {image_storage} does not support import content")
+
+    rows = api.request(
+        "GET", f"/nodes/{settings.node}/storage/{image_storage}/content", {"content": "import"}
+    )
+    if not isinstance(rows, list):
+        raise WorkerError(f"storage {image_storage} content is not a list")
+    if not any(
+        isinstance(row, dict) and row.get("volid") == settings.image_volid for row in rows
+    ):
+        raise WorkerError(f"image {settings.image_volid} is not present on storage {image_storage}")
+    matches = [
+        row for row in rows if isinstance(row, dict) and row.get("volid") == settings.image_volid
+    ]
+    if len(matches) != 1:
+        raise WorkerError(f"image {settings.image_volid} is listed more than once")
+    size = matches[0].get("size")
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise WorkerError(f"image {settings.image_volid} has no readable size")
+    if size != settings.image_size:
+        raise WorkerError(
+            f"image {settings.image_volid} is {size} bytes, not the recorded {settings.image_size}"
+        )
+
+
+def _create_params(settings: Settings) -> dict[str, Any]:
+    return {
+        "vmid": settings.vmid,
+        "name": settings.name,
+        "tags": TAG,
+        "onboot": 1,
+        "cores": CORES,
+        "cpu": "host",
+        "memory": MEMORY_MIB,
+        "balloon": 0,
+        "scsihw": "virtio-scsi-single",
+        "scsi0": f"{settings.storage}:0,import-from={settings.image_volid}",
+        "ide2": f"{settings.storage}:cloudinit",
+        "boot": "order=scsi0",
+        "net0": f"virtio,bridge={settings.bridge}",
+        "ostype": "l26",
+        "serial0": "socket",
+        "ciuser": settings.ci_user,
+        "sshkeys": urllib.parse.quote(settings.ssh_key.strip(), safe=""),
+        "ipconfig0": _ipconfig(settings),
+        "nameserver": settings.nameserver,
+        "ciupgrade": 0,
+    }
+
+
+def _read_config(api: Api, settings: Settings) -> dict:
+    config = api.request("GET", f"/nodes/{settings.node}/qemu/{settings.vmid}/config")
+    if not isinstance(config, dict):
+        raise WorkerError(f"VM {settings.vmid} configuration is not an object")
+    return config
+
+
+def _update_existing(
+    api: Api, settings: Settings, guest: Guest, config: dict, poll: float, timeout: float
+) -> dict[str, Any]:
+    stopped = guest.status == "stopped"
+    fixes, grow, errors = drift(settings, config, stopped)
+    if errors:
+        raise WorkerError(_drift_message(f"refusing to change existing VM {settings.vmid}", fixes, grow, errors))
+    if not fixes and not grow:
+        return {"changed": False, "msg": f"worker VM {settings.vmid} is already as configured"}
+    if fixes:
+        digest = config.get("digest")
+        if not isinstance(digest, str) or not digest:
+            raise WorkerError(
+                f"VM {settings.vmid} configuration has no digest; refusing to change it"
+            )
+        body = dict(fixes)
+        body["digest"] = digest
+        api.request("PUT", f"/nodes/{settings.node}/qemu/{settings.vmid}/config", body)
+    if grow:
+        data = api.request(
+            "PUT",
+            f"/nodes/{settings.node}/qemu/{settings.vmid}/resize",
+            {"disk": "scsi0", "size": f"{DISK_GIB}G"},
+        )
+        if isinstance(data, str):
+            wait_task(api, settings.node, data, poll, timeout)
+    fresh = _read_config(api, settings)
+    left_fixes, left_grow, left_errors = drift(settings, fresh, True)
+    if left_errors or left_fixes or left_grow:
+        raise WorkerError(
+            _drift_message(f"worker VM {settings.vmid} still differs after the update", left_fixes, left_grow, left_errors)
+        )
+    return {"changed": True, "msg": f"updated worker VM {settings.vmid} ({settings.name})"}
+
+
+def provision(api: Api, settings: Settings, poll: float, timeout: float) -> dict[str, Any]:
+    """Create the worker VM or reconcile safely fixable drift on the existing one."""
+    validate_settings(settings)
+    validate_vmid(settings.vmid)
+    require_full_visibility(api)
+    guests = list_guests(api, settings.node)
+    found = find_worker(api, settings, guests)
+    if found is not None:
+        guest, config = found
+        return _update_existing(api, settings, guest, config, poll, timeout)
+
+    _check_image(api, settings)
+    data = api.request("POST", f"/nodes/{settings.node}/qemu", _create_params(settings))
+    wait_task(api, settings.node, data, poll, timeout)
+    data = api.request(
+        "PUT",
+        f"/nodes/{settings.node}/qemu/{settings.vmid}/resize",
+        {"disk": "scsi0", "size": f"{DISK_GIB}G"},
+    )
+    if isinstance(data, str):
+        wait_task(api, settings.node, data, poll, timeout)
+    config = _read_config(api, settings)
+    fixes, grow, errors = drift(settings, config, True)
+    if errors or fixes or grow:
+        raise WorkerError(
+            _drift_message(f"created VM {settings.vmid} differs from the configuration", fixes, grow, errors)
+        )
+    return {"changed": True, "msg": f"created worker VM {settings.vmid} ({settings.name})"}
+
+
+def _check_e2e_guests(guests: list[Guest]) -> None:
+    offenders = sorted(
+        guest.vmid for guest in guests if guest.vmid in E2E_VMIDS and guest.status != "stopped"
+    )
+    if offenders:
+        raise WorkerError(
+            "refusing to start the worker VM: e2e guests are running: "
+            + ", ".join(str(vmid) for vmid in offenders)
+        )
+
+
+def _check_onboot(api: Api, settings: Settings, guests: list[Guest]) -> None:
+    offenders: list[int] = []
+    for guest in guests:
+        if guest.vmid == settings.vmid:
+            continue
+        config = api.request(
+            "GET", f"/nodes/{settings.node}/{guest.kind}/{guest.vmid}/config"
+        )
+        if not isinstance(config, dict):
+            raise WorkerError(f"guest {guest.vmid} configuration is not readable")
+        if config.get("onboot") in (1, "1"):
+            offenders.append(guest.vmid)
+    if offenders:
+        raise WorkerError(
+            "refusing to start the worker VM: other guests start on boot: "
+            + ", ".join(str(vmid) for vmid in sorted(offenders))
+        )
+
+
+def _check_memory(settings: Settings, guests: list[Guest]) -> None:
+    total = 0
+    for guest in guests:
+        if guest.vmid == settings.vmid or guest.status == "stopped":
+            continue
+        if guest.maxmem is None:
+            raise WorkerError(
+                f"guest {guest.vmid} has no readable maxmem; refusing to start the worker VM"
+            )
+        total += guest.maxmem
+    if total + MEMORY_MIB * MIB > CEILING_MIB * MIB:
+        raise WorkerError(
+            f"refusing to start the worker VM: running guests use {total // MIB} MiB and "
+            f"{MEMORY_MIB} MiB would exceed the {CEILING_MIB} MiB ceiling"
+        )
+
+
+def start(api: Api, settings: Settings, poll: float, timeout: float) -> dict[str, Any]:
+    """Start the worker VM after proving it is safe to do so."""
+    validate_settings(settings)
+    validate_vmid(settings.vmid)
+    require_full_visibility(api)
+    guests = list_guests(api, settings.node)
+    found = find_worker(api, settings, guests)
+    if found is None:
+        raise WorkerError(f"worker VM {settings.vmid} does not exist; provision it first")
+    guest, config = found
+    if guest.status == "running":
+        return {"changed": False, "msg": f"worker VM {settings.vmid} is already running"}
+    if guest.status != "stopped":
+        raise WorkerError(
+            f"worker VM {settings.vmid} is {guest.status}, not stopped; refusing to start it"
+        )
+    fixes, grow, errors = drift(settings, config, True)
+    if errors or fixes or grow:
+        raise WorkerError(
+            _drift_message(f"refusing to start VM {settings.vmid}", fixes, grow, errors)
+            + "; run provision first"
+        )
+    _check_e2e_guests(guests)
+    _check_onboot(api, settings, guests)
+    _check_memory(settings, guests)
+    data = api.request("POST", f"/nodes/{settings.node}/qemu/{settings.vmid}/status/start")
+    wait_task(api, settings.node, data, poll, timeout)
+    return {"changed": True, "msg": f"started worker VM {settings.vmid} ({settings.name})"}
+
+
+def destroy(
+    api: Api, settings: Settings, confirm: str, poll: float, timeout: float
+) -> dict[str, Any]:
+    """Destroy only the worker VM, after an explicit name confirmation."""
+    if confirm != settings.name:
+        raise WorkerError(
+            f"refusing to destroy VM {settings.vmid}: confirm must equal the VM name {settings.name!r}"
+        )
+    validate_settings(settings)
+    validate_vmid(settings.vmid)
+    require_full_visibility(api)
+    guests = list_guests(api, settings.node)
+    found = find_worker(api, settings, guests)
+    if found is None:
+        return {"changed": False, "msg": f"worker VM {settings.vmid} does not exist"}
+    guest, _config = found
+    if guest.status != "stopped":
+        raise WorkerError(
+            f"worker VM {settings.vmid} is {guest.status}; shut it down before destroying it"
+        )
+    data = api.request(
+        "DELETE",
+        f"/nodes/{settings.node}/qemu/{settings.vmid}",
+        {"purge": 1, "destroy-unreferenced-disks": 0},
+    )
+    wait_task(api, settings.node, data, poll, timeout)
+    return {"changed": True, "msg": f"destroyed worker VM {settings.vmid} ({settings.name})"}
+
+
+def main() -> None:
+    """Read the module arguments and run one lifecycle action."""
+    module = AnsibleModule(
+        argument_spec={
+            "action": {"type": "str", "required": True, "choices": ["provision", "start", "destroy"]},
+            "api_url": {"type": "str", "required": True},
+            "ca_file": {"type": "str", "required": True},
+            "token_id": {"type": "str", "required": True},
+            "token_secret": {"type": "str", "required": True, "no_log": True},
+            "node": {"type": "str", "required": True},
+            "vmid": {"type": "int", "required": True},
+            "name": {"type": "str", "required": True},
+            "storage": {"type": "str", "required": True},
+            "bridge": {"type": "str", "required": True},
+            "image_volid": {"type": "str", "required": True},
+            "image_size": {"type": "int", "required": True},
+            "ci_user": {"type": "str", "required": True},
+            "ssh_key": {"type": "str", "required": True},
+            "ipv4_cidr": {"type": "str", "required": True},
+            "gateway": {"type": "str", "required": True},
+            "nameserver": {"type": "str", "required": True},
+            "confirm": {"type": "str", "default": ""},
+            "poll_interval": {"type": "float", "default": 2},
+            "task_timeout": {"type": "int", "default": 900},
+        },
+        supports_check_mode=False,
+    )
+    params = module.params
+    try:
+        settings = Settings(
+            node=params["node"],
+            vmid=params["vmid"],
+            name=params["name"],
+            storage=params["storage"],
+            bridge=params["bridge"],
+            image_volid=params["image_volid"],
+            image_size=params["image_size"],
+            ci_user=params["ci_user"],
+            ssh_key=params["ssh_key"],
+            ipv4_cidr=params["ipv4_cidr"],
+            gateway=params["gateway"],
+            nameserver=params["nameserver"],
+        )
+        api = Api(params["api_url"], params["ca_file"], params["token_id"], params["token_secret"])
+        action = params["action"]
+        if action == "provision":
+            result = provision(api, settings, params["poll_interval"], params["task_timeout"])
+        elif action == "start":
+            result = start(api, settings, params["poll_interval"], params["task_timeout"])
+        else:
+            result = destroy(
+                api,
+                settings,
+                params["confirm"],
+                params["poll_interval"],
+                params["task_timeout"],
+            )
+    except WorkerError as exc:
+        module.fail_json(msg=str(exc))
+        return
+    module.exit_json(changed=result["changed"], msg=result["msg"])
+
+
+if __name__ == "__main__":
+    main()
