@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import html
 import http.client
 import importlib.util
 import ipaddress
@@ -94,33 +95,48 @@ BRIDGE_PATH = f"/sdn/zones/localnetwork/{BRIDGE}"
 ACTION_NAMES = ["provision", "start", "destroy"]
 
 
-def secret_fragments():
-    """Every six-character window of the secret."""
-    return [
-        TOKEN_SECRET[index : index + 6]
-        for index in range(len(TOKEN_SECRET) - 5)
-    ]
-
-
 JSON_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
+def _decode_unicode_escapes(text):
+    return JSON_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
+
+
 def decoded_views(text):
-    """The text as shown, percent-decoded and JSON-unescaped."""
+    """The text as shown and after up to five rounds of the module's decodings."""
     yield text
-    yield urllib.parse.unquote(text)
-    yield JSON_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
+    current = text
+    for _ in range(5):
+        start = current
+        for decode in (urllib.parse.unquote, html.unescape, _decode_unicode_escapes):
+            current = decode(current)
+            yield current
+        if current == start:
+            break
+
+
+def _compact(text):
+    return re.sub(r"[^0-9a-z]", "", text.casefold())
 
 
 def assert_no_secret(text):
     """No form, case or encoding of the secret, and no six-character fragment."""
     secret = TOKEN_SECRET.casefold()
+    compact_secret = _compact(secret)
+    fragments = {
+        secret[index : index + 6] for index in range(len(secret) - 5)
+    } | {
+        compact_secret[index : index + 6]
+        for index in range(len(compact_secret) - 5)
+    }
     for view in decoded_views(text):
-        assert secret not in view.casefold(), f"secret leaked in {view!r}"
-        for fragment in secret_fragments():
-            assert fragment.casefold() not in view.casefold(), (
-                f"secret fragment leaked: {fragment!r}"
-            )
+        folded = view.casefold()
+        compact = _compact(view)
+        assert secret not in folded, f"secret leaked in {view!r}"
+        assert compact_secret not in compact, f"secret leaked in {view!r}"
+        for fragment in fragments:
+            assert fragment not in folded, f"secret fragment leaked: {fragment!r}"
+            assert fragment not in compact, f"secret fragment leaked: {fragment!r}"
 
 
 def rendered_error(info):
@@ -143,19 +159,33 @@ def percent_encoded(text):
     return "".join(f"%{ord(character):02X}" for character in text)
 
 
+def html_encoded(text):
+    """HTML-encode every character as a hexadecimal numeric entity."""
+    return "".join(f"&#x{ord(character):x};" for character in text)
+
+
 ECHO_CASES = (
     ("raw", TOKEN_SECRET, "value"),
     ("upper", TOKEN_SECRET.upper(), "value"),
     ("mixed", TOKEN_SECRET.swapcase(), "value"),
+    ("no_dashes", TOKEN_SECRET.replace("-", ""), "value"),
+    ("extra_dashes", TOKEN_SECRET.replace("-", "--"), "value"),
+    ("spaced", TOKEN_SECRET.replace("-", " - "), "value"),
     ("json_every", json_escaped(TOKEN_SECRET), "value"),
     ("json_dashes", TOKEN_SECRET.replace("-", "\\u002d"), "value"),
     ("percent_dashes", TOKEN_SECRET.replace("-", "%2D"), "value"),
     ("percent_every", percent_encoded(TOKEN_SECRET), "value"),
+    ("html_every", html_encoded(TOKEN_SECRET), "value"),
+    ("html_dashes", TOKEN_SECRET.replace("-", "&#45;"), "value"),
+    ("double_percent", percent_encoded(percent_encoded(TOKEN_SECRET)), "value"),
+    ("double_json", json_escaped(json_escaped(TOKEN_SECRET)), "value"),
+    ("percent_then_json", percent_encoded(json_escaped(TOKEN_SECRET)), "value"),
     ("json_list", TOKEN_SECRET, "list"),
     ("json_key", TOKEN_SECRET, "key"),
+    ("json_nested", TOKEN_SECRET, "nested"),
 )
 
-ECHO_KINDS = ("http_401", "http_500", "invalid_json", "missing_data")
+ECHO_KINDS = ("http_401", "http_500", "invalid_json", "missing_data", "http_200_data")
 
 
 def json_body(form, shape):
@@ -164,22 +194,44 @@ def json_body(form, shape):
         return f'["{form}"]'
     if shape == "key":
         return f'{{"{form}": 1}}'
+    if shape == "nested":
+        return f'{{"outer": {{"inner": ["{form}"]}}}}'
     return f'{{"value": "{form}"}}'
 
 
-def straddled_json_body(form, shape):
+def data_body(form, shape):
+    """A successful response body whose ``data`` embeds ``form``."""
+    return '{"data": ' + json_body(form, shape) + "}"
+
+
+def straddled_json_body(form, shape, outer_prefix="", outer_suffix=""):
     """The same body with ``form`` straddling character 300."""
-    prefix = {"list": '["', "key": '{"'}.get(shape, '{"value": "')
-    suffix = {"list": '"]', "key": '": 1}'}.get(shape, '"}')
+    prefix = {
+        "list": '["',
+        "key": '{"',
+        "nested": '{"outer": {"inner": ["',
+    }.get(shape, '{"value": "')
+    suffix = {
+        "list": '"]',
+        "key": '": 1}',
+        "nested": '"]}}',
+    }.get(shape, '"}')
+    prefix = outer_prefix + prefix
+    suffix = suffix + outer_suffix
     padding = "P" * max(0, 290 - len(prefix))
     return prefix + padding + form + "y" * 40 + suffix
 
 
 def echo_error(kind, form, shape, straddle):
-    """A fake error response that echoes ``form`` in the reason and body."""
+    """A fake response that echoes ``form`` in the reason and body."""
     reason = straddled(form) if straddle else form
     if kind == "invalid_json":
         body = '{"value": "' + ("P" * 288 if straddle else "") + form
+    elif kind == "http_200_data":
+        if straddle:
+            body = straddled_json_body(form, shape, '{"data": ', "}")
+        else:
+            body = data_body(form, shape)
     elif straddle:
         body = straddled_json_body(form, shape)
     else:
@@ -328,14 +380,74 @@ class QuietServer(ThreadingHTTPServer):
         pass
 
 
+WORKER_USER = "worker@pve"
+ROLE_AUDIT = "OrcaWorkerAudit"
+ROLE_ACL = "OrcaWorkerAcl"
+ROLE_VM = "OrcaWorkerVm"
+ROLE_VM_NO_AUDIT = "OrcaWorkerVmNoAudit"
+ROLE_DISK = "OrcaWorkerDisk"
+ROLE_IMAGE = "OrcaWorkerImage"
+ROLE_NET = "OrcaWorkerNet"
+DERIVED = object()
+
+
+def default_roles():
+    return {
+        ROLE_AUDIT: {"VM.Audit"},
+        ROLE_ACL: {"Sys.Audit"},
+        ROLE_VM: set(CREATE_PRIVILEGES) | {"VM.Audit", "VM.PowerMgmt"},
+        ROLE_VM_NO_AUDIT: set(CREATE_PRIVILEGES) | {"VM.PowerMgmt"},
+        ROLE_DISK: {"Datastore.AllocateSpace"},
+        ROLE_IMAGE: {"Datastore.Audit"},
+        ROLE_NET: {"SDN.Use"},
+    }
+
+
+def acl_entry(path, kind, ugid, roleid, propagate=1):
+    return {
+        "path": path,
+        "type": kind,
+        "ugid": ugid,
+        "roleid": roleid,
+        "propagate": propagate,
+    }
+
+
 def default_acl():
-    """The token's ACLs: writes on the worker VM path and the scoped storage/bridge grants."""
-    worker = {privilege: 1 for privilege in CREATE_PRIVILEGES}
-    worker["VM.Audit"] = 1
-    worker["VM.PowerMgmt"] = 1
+    """The docs' grants, stated once for the owning user and once for the token."""
+    entries = []
+    for kind, ugid in (("user", WORKER_USER), ("token", TOKEN_ID)):
+        entries.extend(
+            (
+                acl_entry("/vms", kind, ugid, ROLE_AUDIT, 1),
+                acl_entry(WORKER_PATH, kind, ugid, ROLE_VM, 1),
+                acl_entry("/access", kind, ugid, ROLE_ACL, 0),
+                acl_entry(STORAGE_PATH, kind, ugid, ROLE_DISK, 1),
+                acl_entry(IMAGE_STORAGE_PATH, kind, ugid, ROLE_IMAGE, 1),
+                acl_entry(BRIDGE_PATH, kind, ugid, ROLE_NET, 1),
+            )
+        )
+    return entries
+
+
+def with_role(entries, path, roleid, propagate=1):
+    """Replace the user and token grants at ``path`` with one role."""
+    kept = [entry for entry in entries if entry["path"] != path]
+    for kind, ugid in (("user", WORKER_USER), ("token", TOKEN_ID)):
+        kept.append(acl_entry(path, kind, ugid, roleid, propagate))
+    return kept
+
+
+def without_path(entries, path):
+    return [entry for entry in entries if entry["path"] != path]
+
+
+def visible_permissions():
+    """The token's well-formed effective map for the default grants."""
     return {
         "/vms": {"VM.Audit": 1},
-        WORKER_PATH: worker,
+        WORKER_PATH: {privilege: 1 for privilege in default_roles()[ROLE_VM]},
+        "/access": {"Sys.Audit": 0},
         STORAGE_PATH: {"Datastore.AllocateSpace": 1},
         IMAGE_STORAGE_PATH: {"Datastore.Audit": 1},
         BRIDGE_PATH: {"SDN.Use": 1},
@@ -361,7 +473,11 @@ class FakePve:
                 {"volid": IMAGE_VOLID, "size": IMAGE_SIZE, "content": "import"}
             ]
         }
+        self.roles = default_roles()
         self.acl = default_acl()
+        self.pool_members = {}
+        self.permissions_override = DERIVED
+        self.acl_override = DERIVED
         self.tasks = {}
         self.task_serial = 0
         self.next_task_states = []
@@ -404,33 +520,117 @@ class FakePve:
 
     @property
     def permissions(self):
-        """The effective map Proxmox reports: a child ACL replaces inherited privileges."""
-        if not isinstance(self.acl, dict):
-            return self.acl
-        effective = {}
-        for path, privileges in self.acl.items():
-            effective[path] = dict(privileges)
-        return effective
+        """The token's effective map, or an injected malformed value."""
+        if self.permissions_override is not DERIVED:
+            return self.permissions_override
+        return self.effective_permissions()
 
     @permissions.setter
     def permissions(self, value):
-        if isinstance(value, dict):
-            self.acl = {path: dict(privileges) for path, privileges in value.items()}
-        else:
-            self.acl = value
+        self.permissions_override = value
+
+    def derive_permissions(self):
+        self.permissions_override = DERIVED
+
+    def _token_entries(self, path=None):
+        entries = [
+            entry
+            for entry in self.acl
+            if isinstance(entry, dict)
+            and entry.get("type") == "token"
+            and entry.get("ugid") == TOKEN_ID
+        ]
+        if path is not None:
+            entries = [entry for entry in entries if entry.get("path") == path]
+        return entries
+
+    def _merge(self, entries):
+        if any(entry.get("roleid") == "NoAccess" for entry in entries):
+            return {}
+        privileges = {}
+        for entry in entries:
+            value = 1 if entry.get("propagate") == 1 else 0
+            for privilege in self.roles.get(entry.get("roleid"), ()):
+                privileges[privilege] = max(privileges.get(privilege, 0), value)
+        return privileges
+
+    def _guest_pool(self, vmid):
+        for pool, members in self.pool_members.items():
+            if vmid in members:
+                return pool
+        return None
+
+    def _pool_hides(self, vmid):
+        pool = self._guest_pool(vmid)
+        if pool is None:
+            return False
+        for entry in self.acl:
+            if not isinstance(entry, dict) or entry.get("roleid") != "NoAccess":
+                continue
+            path = entry.get("path")
+            if path == "/pool":
+                return True
+            if isinstance(path, str) and path.startswith("/pool/"):
+                if pool == path or pool.startswith(path + "/"):
+                    return True
+        return False
+
+    @staticmethod
+    def _guest_vmid(path):
+        match = re.fullmatch(r"/vms/(\d+)", path)
+        return int(match.group(1)) if match else None
+
+    def effective_privileges(self, path):
+        """The privileges effective for the token at ``path`` under Proxmox rules."""
+        vmid = self._guest_vmid(path)
+        if vmid is not None and self._pool_hides(vmid):
+            return {}
+        entries = self._token_entries(path)
+        if entries:
+            return self._merge(entries)
+        if vmid is not None:
+            pool = self._guest_pool(vmid)
+            if pool is not None:
+                pool_entries = self._token_entries(pool)
+                if pool_entries:
+                    return self._merge(pool_entries)
+        parent = path.rstrip("/")
+        while "/" in parent:
+            parent = parent.rsplit("/", 1)[0] or "/"
+            entries = self._token_entries(parent)
+            if entries:
+                return self._merge(entries)
+            if parent == "/":
+                break
+        return {}
 
     def privileges_for(self, path):
-        """The privileges effective at ``path``: its ACL, else the nearest ancestor's."""
-        if not isinstance(self.acl, dict):
-            return {}
-        if path in self.acl:
-            return dict(self.acl[path])
-        parent = path
-        while "/" in parent:
-            parent = parent.rsplit("/", 1)[0]
-            if parent in self.acl:
-                return dict(self.acl[parent])
-        return {}
+        return self.effective_privileges(path)
+
+    def visible(self, vmid):
+        return self.effective_privileges(f"/vms/{vmid}").get("VM.Audit") == 1
+
+    def effective_permissions(self):
+        paths = {"/vms", "/access"}
+        for entry in self.acl:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                paths.add(entry["path"])
+        for kind in self.guests.values():
+            for vmid in kind:
+                paths.add(f"/vms/{vmid}")
+        permissions = {}
+        for path in sorted(paths):
+            privileges = self.effective_privileges(path)
+            if privileges:
+                permissions[path] = privileges
+        return permissions
+
+    def acl_response(self):
+        if self.acl_override is not DERIVED:
+            return self.acl_override
+        if "Sys.Audit" not in self.effective_privileges("/access"):
+            return []
+        return [dict(entry) if isinstance(entry, dict) else entry for entry in self.acl]
 
     def close(self):
         self.httpd.shutdown()
@@ -519,12 +719,17 @@ class FakePve:
         if method == "GET" and path == "/access/permissions":
             return 200, {"data": self.permissions}
 
+        if method == "GET" and path == "/access/acl":
+            return 200, {"data": self.acl_response()}
+
         match = re.fullmatch(r"/nodes/([^/]+)/(qemu|lxc)", path)
         if match and method == "GET":
             node, kind = match.groups()
             if node != self.node:
                 return 404, {"data": None}
-            return 200, {"data": list(self.guests[kind].values())}
+            return 200, {
+                "data": [row for vmid, row in self.guests[kind].items() if self.visible(vmid)]
+            }
 
         match = re.fullmatch(r"/nodes/([^/]+)/(qemu|lxc)/(\d+)/config", path)
         if match:
@@ -532,6 +737,8 @@ class FakePve:
             vmid = int(raw_vmid)
             if node != self.node or vmid not in self.configs[kind]:
                 return 404, {"data": None}
+            if not self.visible(vmid):
+                return 403, {"data": None}
             if method == "GET":
                 return 200, {"data": dict(self.configs[kind][vmid])}
             if method == "PUT" and kind == "qemu":
@@ -631,7 +838,15 @@ class FakePve:
             self.guests["qemu"].pop(vmid, None)
             self.configs["qemu"].pop(vmid, None)
             # Proxmox removes the VM's own ACLs together with the VM.
-            self.acl.pop(f"/vms/{vmid}", None)
+            if isinstance(self.acl, list):
+                self.acl = [
+                    entry
+                    for entry in self.acl
+                    if not (
+                        isinstance(entry, dict)
+                        and entry.get("path") == f"/vms/{vmid}"
+                    )
+                ]
             return 200, {"data": self.new_task()}
 
         match = re.fullmatch(r"/nodes/([^/]+)/storage/([^/]+)/status", path)
@@ -813,7 +1028,7 @@ def test_echoed_secret_is_withheld_through_api(fake, certs, kind, name, form, sh
     fake.default_error = echo_error(kind, form, shape, straddle)
     with pytest.raises(mod.WorkerError) as info:
         make_api(fake, certs).request("GET", "/access/permissions")
-    assert "returned HTTP" in str(info.value)
+    assert "withheld" in str(info.value)
     assert_no_secret(rendered_error(info))
 
 
@@ -830,6 +1045,210 @@ def test_echoed_secret_is_withheld_through_main(fake, certs, capsys, kind, name,
     assert json.loads(out)["failed"] is True
 
 
+def inject_data(fake, method, path, value):
+    fake.errors[(method, path)] = {"status": 200, "body": {"data": value}}
+
+
+def action_write(action, fake):
+    if action == "provision":
+        return "POST", f"/api2/json/nodes/{fake.node}/qemu"
+    if action == "start":
+        return "POST", f"/api2/json/nodes/{fake.node}/qemu/{VMID}/status/start"
+    return "DELETE", f"/api2/json/nodes/{fake.node}/qemu/{VMID}"
+
+
+TAINT_FORMS = (
+    TOKEN_SECRET,
+    TOKEN_SECRET.upper(),
+    TOKEN_SECRET.replace("-", ""),
+    html_encoded(TOKEN_SECRET),
+    json_escaped(TOKEN_SECRET),
+    percent_encoded(json_escaped(TOKEN_SECRET)),
+)
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+@pytest.mark.parametrize("form", TAINT_FORMS)
+def test_tainted_http_200_task_result_is_withheld(fake, certs, action, form):
+    if action != "provision":
+        fake.add_guest()
+    method, path = action_write(action, fake)
+    inject_data(fake, method, path, f"UPID:{form}")
+    with pytest.raises(mod.WorkerError) as info:
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert "withheld" in str(info.value)
+    assert_no_secret(rendered_error(info))
+    assert len(writes(fake)) == 1
+    if action == "destroy":
+        assert VMID in fake.guests["qemu"]
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+@pytest.mark.parametrize("field", ["exitstatus", "status"])
+@pytest.mark.parametrize("form", [TOKEN_SECRET, html_encoded(TOKEN_SECRET)])
+def test_tainted_task_field_is_withheld(fake, certs, action, field, form):
+    if action != "provision":
+        fake.add_guest()
+    state = {"status": "stopped", "exitstatus": "OK"}
+    state[field] = form
+    fake.next_task_states = [[state]]
+    with pytest.raises(mod.WorkerError) as info:
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert "withheld" in str(info.value)
+    assert_no_secret(rendered_error(info))
+    assert len(writes(fake)) == 1
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+@pytest.mark.parametrize("field", ["name", "lock"])
+@pytest.mark.parametrize("form", [TOKEN_SECRET, percent_encoded(TOKEN_SECRET)])
+def test_tainted_config_field_is_withheld(fake, certs, action, field, form):
+    fake.add_guest(config=good_config(**{field: form}))
+    with pytest.raises(mod.WorkerError) as info:
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert "withheld" in str(info.value)
+    assert_no_secret(rendered_error(info))
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("form", [TOKEN_SECRET, html_encoded(TOKEN_SECRET)])
+def test_tainted_permission_map_key_is_withheld(fake, certs, form):
+    fake.permissions = {
+        "/vms": {"VM.Audit": 1},
+        "/access": {"Sys.Audit": 0},
+        f"/vms/{form}": {"VM.Audit": 1},
+    }
+    with pytest.raises(mod.WorkerError) as info:
+        mod.require_full_visibility(make_api(fake, certs))
+    assert "withheld" in str(info.value)
+    assert_no_secret(rendered_error(info))
+    assert len(fake.log) == 1
+
+
+def test_tainted_acl_entry_is_withheld(fake, certs):
+    fake.permissions = visible_permissions()
+    fake.acl_override = [acl_entry(TOKEN_SECRET, "token", TOKEN_ID, ROLE_AUDIT)]
+    with pytest.raises(mod.WorkerError) as info:
+        mod.require_full_visibility(make_api(fake, certs))
+    assert "withheld" in str(info.value)
+    assert_no_secret(rendered_error(info))
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"outer": {"inner": [TOKEN_SECRET]}},
+        {TOKEN_SECRET: {"outer": 1}},
+    ],
+)
+def test_tainted_nested_success_data_is_withheld(fake, certs, value):
+    inject_data(fake, "POST", f"/api2/json/nodes/{fake.node}/qemu", value)
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "withheld" in str(info.value)
+    assert_no_secret(rendered_error(info))
+    assert len(writes(fake)) == 1
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        TOKEN_SECRET,
+        TOKEN_SECRET.upper(),
+        TOKEN_SECRET.replace("-", ""),
+        TOKEN_SECRET.replace("-", "&#45;"),
+        html_encoded(TOKEN_SECRET),
+        percent_encoded(json_escaped(TOKEN_SECRET)),
+    ],
+)
+def test_reason_only_echo_is_withheld_through_api(fake, certs, form):
+    fake.default_error = {
+        "status": 500,
+        "reason": f"denied {form}",
+        "body": {"data": None},
+    }
+    with pytest.raises(mod.WorkerError) as info:
+        make_api(fake, certs).request("GET", "/access/permissions")
+    assert "withheld" in str(info.value)
+    assert_no_secret(rendered_error(info))
+
+
+@pytest.mark.parametrize(
+    "form",
+    [TOKEN_SECRET, TOKEN_SECRET.replace("-", "&#45;"), percent_encoded(json_escaped(TOKEN_SECRET))],
+)
+@pytest.mark.parametrize("shape", ["value", "nested", "key"])
+def test_body_only_echo_with_a_safe_reason_is_withheld(fake, certs, form, shape):
+    fake.default_error = {
+        "status": 200,
+        "reason": "OK",
+        "body": data_body(form, shape),
+    }
+    with pytest.raises(mod.WorkerError) as info:
+        make_api(fake, certs).request("GET", "/access/permissions")
+    assert "withheld" in str(info.value)
+    assert_no_secret(rendered_error(info))
+
+
+@pytest.mark.parametrize("form", [TOKEN_SECRET.replace("-", "&#45;"), percent_encoded(json_escaped(TOKEN_SECRET))])
+def test_main_withholds_a_reason_only_echo(fake, certs, capsys, form):
+    fake.default_error = {
+        "status": 401,
+        "reason": f"denied {form}",
+        "body": {"data": None},
+    }
+    code = run_main(module_args(fake, certs))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+@pytest.mark.parametrize("form", [TOKEN_SECRET, html_encoded(TOKEN_SECRET)])
+def test_main_withholds_tainted_task_data(fake, certs, capsys, action, form):
+    if action != "provision":
+        fake.add_guest()
+    method, path = action_write(action, fake)
+    inject_data(fake, method, path, f"UPID:{form}")
+    overrides = {"action": action}
+    if action == "destroy":
+        overrides["confirm"] = NAME
+    code = run_main(module_args(fake, certs, **overrides))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+
+
+def test_main_withholds_a_tainted_success_message(fake, certs, capsys, monkeypatch):
+    monkeypatch.setattr(
+        mod,
+        "provision",
+        lambda *args, **kwargs: {"changed": True, "msg": f"created {TOKEN_SECRET}"},
+    )
+    code = run_main(module_args(fake, certs))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code == 0
+    assert payload["changed"] is True
+    assert "withheld" in payload["msg"]
+
+
+def test_main_withholds_a_tainted_failure_message(fake, certs, capsys, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise mod.WorkerError(f"refused {TOKEN_SECRET}")
+
+    monkeypatch.setattr(mod, "provision", refuse)
+    code = run_main(module_args(fake, certs))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert "withheld" in payload["msg"]
+
+
 def test_legitimate_proxmox_error_body_is_still_shown(fake, certs):
     fake.default_error = {
         "status": 500,
@@ -839,6 +1258,18 @@ def test_legitimate_proxmox_error_body_is_still_shown(fake, certs):
         make_api(fake, certs).request("GET", "/access/permissions")
     assert "already exists" in str(info.value)
     assert "vmid" in str(info.value)
+    assert_no_secret(rendered_error(info))
+
+
+def test_legitimate_error_body_is_shown_without_escapes(fake, certs):
+    fake.default_error = {
+        "status": 500,
+        "body": '{"data": null, "errors": {"value": "caf\\u00e9"}}',
+    }
+    with pytest.raises(mod.WorkerError) as info:
+        make_api(fake, certs).request("GET", "/access/permissions")
+    assert "caf\u00e9" in str(info.value)
+    assert "\\u00e9" not in str(info.value)
     assert_no_secret(rendered_error(info))
 
 
@@ -868,8 +1299,15 @@ def test_invalid_header_value_hides_the_secret(fake, certs, monkeypatch):
 
 @pytest.mark.parametrize(
     "echo",
-    [TOKEN_SECRET.upper(), percent_encoded(TOKEN_SECRET), json_escaped(TOKEN_SECRET)],
-    ids=["upper", "percent", "json"],
+    [
+        TOKEN_SECRET.upper(),
+        percent_encoded(TOKEN_SECRET),
+        json_escaped(TOKEN_SECRET),
+        TOKEN_SECRET.replace("-", "&#45;"),
+        percent_encoded(json_escaped(TOKEN_SECRET)),
+        TOKEN_SECRET.replace("-", ""),
+    ],
+    ids=["upper", "percent", "json", "html_dashes", "percent_json", "no_dashes"],
 )
 def test_transport_error_echo_is_withheld(fake, certs, monkeypatch, echo):
     def refuse(*args, **kwargs):
@@ -936,14 +1374,42 @@ def test_supported_token_ids_are_accepted(fake, certs, token_id):
 # --- Visibility -------------------------------------------------------------
 
 
-def test_full_visibility_map_is_accepted(fake, certs):
-    fake.permissions = {
-        "/vms": {"VM.Audit": 1},
-        "/vms/120": {"VM.Audit": 1},
-        "/storage/local": {"Datastore.Audit": 1},
-    }
+def test_full_visibility_reads_permissions_then_acl(fake, certs):
     mod.require_full_visibility(make_api(fake, certs))
-    assert len(fake.log) == 1
+    assert [entry.path for entry in fake.log] == [
+        "/api2/json/access/permissions",
+        "/api2/json/access/acl",
+    ]
+
+
+@pytest.mark.parametrize("value", [0, 1])
+def test_full_visibility_accepts_either_sys_audit_flag(fake, certs, value):
+    fake.permissions = dict(visible_permissions(), **{"/access": {"Sys.Audit": value}})
+    mod.require_full_visibility(make_api(fake, certs))
+
+
+def test_full_visibility_accepts_an_extra_guest_acl_with_audit(fake, certs):
+    fake.add_guest(121, name="other", tags="", config={"onboot": 0})
+    fake.acl = with_role(fake.acl, "/vms/121", ROLE_AUDIT)
+    mod.require_full_visibility(make_api(fake, certs))
+
+
+def test_full_visibility_accepts_a_pool_without_noaccess(fake, certs):
+    fake.add_guest(121, name="other", tags="", config={"onboot": 0})
+    fake.pool_members = {"/pool/orca": {121}}
+    fake.acl = fake.acl + [
+        acl_entry("/pool/orca", "user", WORKER_USER, ROLE_AUDIT, 1),
+        acl_entry("/pool/orca", "token", TOKEN_ID, ROLE_AUDIT, 1),
+    ]
+    mod.require_full_visibility(make_api(fake, certs))
+
+
+def test_full_visibility_accepts_noaccess_on_a_storage_path(fake, certs):
+    fake.acl = fake.acl + [
+        acl_entry("/storage/other", "user", WORKER_USER, "NoAccess", 1),
+        acl_entry("/storage/other", "token", TOKEN_ID, "NoAccess", 1),
+    ]
+    mod.require_full_visibility(make_api(fake, certs))
 
 
 @pytest.mark.parametrize(
@@ -954,9 +1420,36 @@ def test_full_visibility_map_is_accepted(fake, certs):
         {"/vms": {}},
         {"/vms": {"VM.Audit": 1}, "/vms/120": {"VM.Config.Options": 1}},
         {"/vms": {"VM.Audit": 1}, "/vms/120": {}},
+        {"/vms": {"VM.Audit": 1}},
+        {"/vms": {"VM.Audit": 1}, "/access": {}},
     ],
 )
 def test_partial_visibility_is_refused(fake, certs, permissions):
+    fake.permissions = permissions
+    with pytest.raises(mod.WorkerError):
+        mod.require_full_visibility(make_api(fake, certs))
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        [],
+        "/vms",
+        {120: {"VM.Audit": 1}},
+        {"": {"VM.Audit": 1}},
+        {"no-leading-slash": {"VM.Audit": 1}},
+        {"/vms": []},
+        {"/vms": {"VM.Audit": True}},
+        {"/vms": {"VM.Audit": 2}},
+        {"/vms": {"VM.Audit": "1"}},
+        {"/vms": {1: 1}},
+        {"/vms": {"VM.Audit": 1}, "/access": {"Sys.Audit": True}},
+        {"/vms": {"VM.Audit": 1}, "/access": {"Sys.Audit": 2}},
+        {"/vms": {"VM.Audit": 1}, "/access": {"Sys.Audit": 1}, "/vms/120": {"VM.Audit": 0}},
+        {"/vms": {"VM.Audit": 1}, "/access": {"Sys.Audit": 1}, "/vms/120": {}},
+    ],
+)
+def test_malformed_permission_maps_are_refused(fake, certs, permissions):
     fake.permissions = permissions
     with pytest.raises(mod.WorkerError):
         mod.require_full_visibility(make_api(fake, certs))
@@ -968,22 +1461,110 @@ def test_visibility_map_not_an_object_is_refused(fake, certs):
         mod.require_full_visibility(make_api(fake, certs))
 
 
+ACL_BASELINE = default_acl()
+
+
+def _acl_case(index, **changes):
+    entries = [dict(entry) for entry in ACL_BASELINE]
+    entries[index].update(changes)
+    return entries
+
+
+def _acl_case_without(index, key):
+    entries = [dict(entry) for entry in ACL_BASELINE]
+    del entries[index][key]
+    return entries
+
+
+ACL_MALFORMED = [
+    {},
+    "entries",
+    [],
+    [None],
+    [1],
+    _acl_case(0, path=None),
+    _acl_case(0, path=120),
+    _acl_case(0, type="role"),
+    _acl_case(0, ugid=""),
+    _acl_case(0, ugid=1),
+    _acl_case(0, roleid=""),
+    _acl_case(0, roleid=None),
+    _acl_case(0, propagate=True),
+    _acl_case(0, propagate=2),
+    _acl_case(0, propagate="1"),
+    _acl_case_without(0, "path"),
+    _acl_case_without(0, "type"),
+    _acl_case_without(0, "ugid"),
+    _acl_case_without(0, "roleid"),
+    _acl_case_without(0, "propagate"),
+    without_path(ACL_BASELINE, "/vms"),
+    without_path(ACL_BASELINE, "/access"),
+    ACL_BASELINE + [None],
+]
+
+
+@pytest.mark.parametrize("entries", ACL_MALFORMED)
+def test_malformed_acl_lists_are_refused(fake, certs, entries):
+    fake.permissions = visible_permissions()
+    fake.acl_override = entries
+    with pytest.raises(mod.WorkerError):
+        mod.require_full_visibility(make_api(fake, certs))
+
+
+def test_acl_guest_path_missing_from_the_map_is_refused(fake, certs):
+    permissions = visible_permissions()
+    permissions.pop(WORKER_PATH)
+    fake.permissions = permissions
+    with pytest.raises(mod.WorkerError) as info:
+        mod.require_full_visibility(make_api(fake, certs))
+    assert WORKER_PATH in str(info.value)
+
+
+def test_empty_acl_list_is_refused(fake, certs):
+    fake.add_guest()
+    fake.acl = without_path(fake.acl, "/access")
+    fake.permissions = visible_permissions()
+    with pytest.raises(mod.WorkerError) as info:
+        mod.require_full_visibility(make_api(fake, certs))
+    assert "empty" in str(info.value)
+
+
+def test_missing_sys_audit_with_a_restricted_acl_blocks_start(fake, certs):
+    fake.add_guest()
+    fake.acl = without_path(fake.acl, "/access")
+    assert fake.acl_response() == []
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "Sys.Audit" in str(info.value)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("pool", ["/pool", "/pool/orca", "/pool/orca/nested"])
+def test_noaccess_on_a_pool_is_refused(fake, certs, pool):
+    fake.acl = fake.acl + [acl_entry(pool, "token", TOKEN_ID, "NoAccess", 1)]
+    with pytest.raises(mod.WorkerError) as info:
+        mod.require_full_visibility(make_api(fake, certs))
+    assert pool in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "path", ["/api2/json/access/permissions", "/api2/json/access/acl"]
+)
+def test_visibility_request_failure_blocks_start(fake, certs, path):
+    fake.add_guest()
+    fake.errors[("GET", path)] = {"status": 403, "body": {"data": None}}
+    with pytest.raises(mod.WorkerError):
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert writes(fake) == []
+
+
 # --- Permission regression --------------------------------------------------
-
-
-def worker_role(with_audit):
-    role = {privilege: 1 for privilege in CREATE_PRIVILEGES}
-    if with_audit:
-        role["VM.Audit"] = 1
-    return role
 
 
 @pytest.mark.parametrize("action", ACTION_NAMES)
 def test_worker_path_role_without_audit_blocks_every_action(fake, certs, action):
     fake.add_guest()
-    acl = default_acl()
-    acl[WORKER_PATH] = worker_role(with_audit=False)
-    fake.acl = acl
+    fake.acl = with_role(fake.acl, WORKER_PATH, ROLE_VM_NO_AUDIT)
     with pytest.raises(mod.WorkerError) as info:
         call_action(action, make_api(fake, certs), make_settings(fake))
     assert "VM.Audit" in str(info.value)
@@ -993,18 +1574,14 @@ def test_worker_path_role_without_audit_blocks_every_action(fake, certs, action)
 @pytest.mark.parametrize("action", ACTION_NAMES)
 def test_worker_path_role_with_audit_passes_the_visibility_guard(fake, certs, action):
     fake.add_guest()
-    acl = default_acl()
-    acl[WORKER_PATH] = worker_role(with_audit=True)
-    fake.acl = acl
+    fake.acl = with_role(fake.acl, WORKER_PATH, ROLE_VM)
     api = make_api(fake, certs)
     mod.require_full_visibility(api)
     assert call_action(action, api, make_settings(fake))["changed"] is (action != "provision")
 
 
 def test_create_needs_allocate_on_the_worker_path(fake, certs):
-    acl = default_acl()
-    acl[WORKER_PATH] = {"VM.Audit": 1}
-    fake.acl = acl
+    fake.acl = with_role(fake.acl, WORKER_PATH, ROLE_AUDIT)
     with pytest.raises(mod.WorkerError) as info:
         mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
     assert "VM.Allocate" in str(info.value)
@@ -1014,13 +1591,21 @@ def test_create_needs_allocate_on_the_worker_path(fake, certs):
 
 def test_destroy_removes_only_the_worker_acl_until_grants_are_restored(fake, certs):
     fake.add_guest()
-    original = default_acl()
+    original = [dict(entry) for entry in fake.acl]
     api = make_api(fake, certs)
     assert mod.destroy(api, make_settings(fake), NAME, 0, 0)["changed"] is True
-    assert WORKER_PATH not in fake.acl
-    assert set(fake.acl) == {"/vms", STORAGE_PATH, IMAGE_STORAGE_PATH, BRIDGE_PATH}
+    assert not [entry for entry in fake.acl if entry["path"] == WORKER_PATH]
+    assert {entry["path"] for entry in fake.acl} == {
+        "/vms",
+        "/access",
+        STORAGE_PATH,
+        IMAGE_STORAGE_PATH,
+        BRIDGE_PATH,
+    }
     for path in (STORAGE_PATH, IMAGE_STORAGE_PATH, BRIDGE_PATH):
-        assert fake.acl[path] == original[path]
+        assert [entry for entry in fake.acl if entry["path"] == path] == [
+            entry for entry in original if entry["path"] == path
+        ]
 
     before = len(fake.log)
     with pytest.raises(mod.WorkerError) as info:
@@ -1029,15 +1614,19 @@ def test_destroy_removes_only_the_worker_acl_until_grants_are_restored(fake, cer
     assert VMID not in fake.guests["qemu"]
     assert not [entry for entry in fake.log[before:] if entry.method == "DELETE"]
 
-    fake.acl[WORKER_PATH] = worker_role(with_audit=True)
+    fake.acl.extend(
+        entry for entry in original if entry["path"] == WORKER_PATH
+    )
     assert mod.provision(api, make_settings(fake), 0, 0)["changed"] is True
 
 
 def test_create_needs_allocate_on_the_storage_path(fake, certs):
-    acl = default_acl()
-    acl[WORKER_PATH] = dict(acl[WORKER_PATH], **{"Datastore.AllocateSpace": 1})
-    acl.pop(STORAGE_PATH)
-    fake.acl = acl
+    fake.roles["OrcaWorkerVmDatastore"] = set(fake.roles[ROLE_VM]) | {
+        "Datastore.AllocateSpace"
+    }
+    fake.acl = with_role(
+        without_path(fake.acl, STORAGE_PATH), WORKER_PATH, "OrcaWorkerVmDatastore"
+    )
     with pytest.raises(mod.WorkerError) as info:
         mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
     assert "Datastore.AllocateSpace" in str(info.value)
@@ -1045,9 +1634,7 @@ def test_create_needs_allocate_on_the_storage_path(fake, certs):
 
 
 def test_create_needs_audit_on_the_image_storage(fake, certs):
-    acl = default_acl()
-    acl.pop(IMAGE_STORAGE_PATH)
-    fake.acl = acl
+    fake.acl = without_path(fake.acl, IMAGE_STORAGE_PATH)
     with pytest.raises(mod.WorkerError) as info:
         mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
     assert "Datastore.Audit" in str(info.value)
@@ -1055,9 +1642,7 @@ def test_create_needs_audit_on_the_image_storage(fake, certs):
 
 
 def test_create_needs_sdn_use_on_the_bridge(fake, certs):
-    acl = default_acl()
-    acl.pop(BRIDGE_PATH)
-    fake.acl = acl
+    fake.acl = without_path(fake.acl, BRIDGE_PATH)
     with pytest.raises(mod.WorkerError) as info:
         mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
     assert "SDN.Use" in str(info.value)
@@ -1066,13 +1651,108 @@ def test_create_needs_sdn_use_on_the_bridge(fake, certs):
 
 def test_resize_needs_allocate_on_the_storage_path(fake, certs):
     fake.add_guest(config=good_config(scsi0=f"{STORAGE}:vm-{VMID}-disk-0,size=32G"))
-    acl = default_acl()
-    acl.pop(STORAGE_PATH)
-    fake.acl = acl
+    fake.acl = without_path(fake.acl, STORAGE_PATH)
     with pytest.raises(mod.WorkerError) as info:
         mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
     assert "Datastore.AllocateSpace" in str(info.value)
     assert [entry for entry in writes(fake) if entry.path.endswith("/resize")]
+
+
+# --- Hidden guests ----------------------------------------------------------
+
+
+HIDDEN_WAYS = (
+    "guest_noaccess",
+    "guest_no_audit",
+    "pool",
+    "pool_name",
+    "pool_nested",
+)
+
+POOL_PATHS = {
+    "pool": "/pool",
+    "pool_name": "/pool/orca",
+    "pool_nested": "/pool/orca/nested",
+}
+
+
+def hide_guest(fake, vmid, how):
+    path = f"/vms/{vmid}"
+    if how == "guest_noaccess":
+        fake.acl = fake.acl + [
+            acl_entry(path, "user", WORKER_USER, "NoAccess", 1),
+            acl_entry(path, "token", TOKEN_ID, "NoAccess", 1),
+        ]
+    elif how == "guest_no_audit":
+        fake.acl = with_role(fake.acl, path, ROLE_VM_NO_AUDIT)
+    else:
+        pool = POOL_PATHS[how]
+        fake.pool_members = {pool: {vmid}}
+        fake.acl = fake.acl + [
+            acl_entry(pool, "user", WORKER_USER, "NoAccess", 1),
+            acl_entry(pool, "token", TOKEN_ID, "NoAccess", 1),
+        ]
+
+
+def assert_visibility_refusal(info):
+    error = str(info.value)
+    assert "NoAccess" in error or "VM.Audit" in error or "Sys.Audit" in error
+
+
+@pytest.mark.parametrize("how", HIDDEN_WAYS)
+def test_hidden_running_e2e_vm_blocks_start(fake, certs, how):
+    fake.add_guest()
+    fake.add_guest(
+        9901,
+        name="e2e-node",
+        tags="",
+        status="running",
+        maxmem=512 * MIB,
+        config={"onboot": 0},
+    )
+    hide_guest(fake, 9901, how)
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert_visibility_refusal(info)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("how", HIDDEN_WAYS)
+def test_hidden_running_onboot_container_blocks_start(fake, certs, how):
+    fake.add_guest()
+    fake.add_guest(
+        130,
+        kind="lxc",
+        name="busy-container",
+        tags="",
+        status="running",
+        maxmem=8192 * MIB,
+        config={"name": "busy-container", "tags": "", "onboot": 1},
+    )
+    hide_guest(fake, 130, how)
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert_visibility_refusal(info)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+def test_hidden_guest_blocks_every_action(fake, certs, action):
+    fake.add_guest()
+    fake.add_guest(
+        130,
+        kind="lxc",
+        name="busy-container",
+        tags="",
+        status="running",
+        maxmem=8192 * MIB,
+        config={"name": "busy-container", "tags": "", "onboot": 1},
+    )
+    hide_guest(fake, 130, "guest_noaccess")
+    with pytest.raises(mod.WorkerError) as info:
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert_visibility_refusal(info)
+    assert writes(fake) == []
 
 
 # --- Guest listing and identity ---------------------------------------------
@@ -1133,7 +1813,14 @@ def test_guest_list_parses_vmid_tags_and_missing_name(fake, certs):
 @pytest.mark.parametrize("action", ACTION_NAMES)
 @pytest.mark.parametrize(
     "permissions",
-    [{}, {"/vms": {"VM.Audit": 1}, "/vms/121": {}}],
+    [
+        {},
+        {
+            "/vms": {"VM.Audit": 1},
+            "/access": {"Sys.Audit": 0},
+            "/vms/121": {},
+        },
+    ],
 )
 def test_visibility_refusal_blocks_every_action(fake, certs, action, permissions):
     fake.add_guest()
@@ -1680,7 +2367,11 @@ def test_missing_maxmem_blocks_the_start(fake, certs):
 def test_partial_guest_list_blocks_the_start(fake, certs):
     fake.add_guest()
     fake.add_guest(121, name="other", tags="", maxmem=512 * MIB, config={"onboot": 0})
-    fake.permissions = {"/vms": {"VM.Audit": 1}, "/vms/121": {}}
+    fake.permissions = {
+        "/vms": {"VM.Audit": 1},
+        "/access": {"Sys.Audit": 0},
+        "/vms/121": {"VM.Audit": 0},
+    }
     with pytest.raises(mod.WorkerError):
         mod.start(make_api(fake, certs), make_settings(fake), 0, 0)
     assert writes(fake) == []
@@ -1999,6 +2690,20 @@ def test_worker_docs_scope_storage_and_bridge_grants():
             for definition in role_add
         ), line
 
+    access_lines = [
+        line
+        for line in lines
+        if "pveum acl modify /access --roles OrcaWorkerAcl" in line
+    ]
+    assert len(access_lines) == 2
+    assert len([line for line in access_lines if "--users" in line]) == 1
+    assert len([line for line in access_lines if "--tokens" in line]) == 1
+    for line in access_lines:
+        assert "--propagate 0" in line
+    assert any(
+        "role add OrcaWorkerAcl " in line and "Sys.Audit" in line for line in role_add
+    )
+
     checks = [line for line in lines if "pvesh get /access/permissions" in line]
     assert checks
     for line in checks:
@@ -2006,3 +2711,17 @@ def test_worker_docs_scope_storage_and_bridge_grants():
 
     assert re.search(r"token secret[^\n]*UUID", text, re.IGNORECASE)
     assert "caller" in text
+
+
+def test_worker_docs_explain_the_visibility_proof():
+    text = WORKER_DOCS.read_text()
+    assert "GET /access/permissions" in text
+    assert "GET /access/acl" in text
+    assert re.search(
+        r"GET /access/acl[^\n]*Sys\.Audit[^\n]*/access", text, re.IGNORECASE
+    )
+    assert re.search(
+        r"Such\s+overrides\s+make\s+every\s+action\s+refuse", text, re.IGNORECASE
+    )
+    assert re.search(r"/access[^\n]*survive[^\n]*destroy", text, re.IGNORECASE)
+    assert re.search(r"Sys\.Audit[^\n]*/access", text, re.IGNORECASE)

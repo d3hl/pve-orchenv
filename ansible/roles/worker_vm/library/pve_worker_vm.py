@@ -5,17 +5,19 @@
 The module talks to the Proxmox API with the standard library only. TLS is always
 verified against the CA file at ``ca_file``: the SSL context keeps hostname checking
 and ``CERT_REQUIRED``, redirects are never followed and no proxy is consulted. The API
-token secret comes from the play's environment lookup, is ``no_log`` and any error
-detail that contains it is withheld.
+token secret comes from the play's environment lookup, is ``no_log`` and any response
+or result that contains it is withheld.
 
-Every action first proves that the token can see every guest, then finds the worker VM
-by VMID, name and the ``orca-worker`` tag. An existing VM is only changed when the
-identity matches; unsafe drift is an error. A create only uses an operator-staged
-image on import-capable storage and never downloads anything.
+Every action first proves from the token's own permission map and ACL list that it can
+see every guest, then finds the worker VM by VMID, name and the ``orca-worker`` tag. An
+existing VM is only changed when the identity matches; unsafe drift is an error. A
+create only uses an operator-staged image on import-capable storage and never
+downloads anything.
 """
 
 from __future__ import annotations
 
+import html
 import http.client
 import ipaddress
 import json
@@ -23,6 +25,7 @@ import re
 import ssl
 import time
 import urllib.parse
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -58,7 +61,42 @@ SIZE_UNITS = {"M": MIB, "G": GIB, "T": 1024 * GIB}
 MAX_DETAIL = 300
 WITHHELD = "<withheld: contains the token secret>"
 NOT_JSON = "<body is not JSON>"
-JSON_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+RESULT_WITHHELD = "the result contains the token secret and was withheld"
+SECRET_VIEW_RE = re.compile(r"[^0-9a-z]")
+UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _secret_view(text: str) -> str:
+    """The lower-case alphanumeric view used to compare secret echoes."""
+    return SECRET_VIEW_RE.sub("", text.casefold())
+
+
+def _decode_unicode_escapes(text: str) -> str:
+    """Decode JSON ``\\uXXXX`` escapes once."""
+    return UNICODE_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
+
+
+def _decoded_candidates(text: str) -> Iterator[str]:
+    """The text and up to five rounds of percent, HTML and Unicode decoding."""
+    yield text
+    current = text
+    for _ in range(5):
+        start = current
+        for decode in (urllib.parse.unquote, html.unescape, _decode_unicode_escapes):
+            current = decode(current)
+            yield current
+        if current == start:
+            break
+
+
+def _contains_secret(secret: str, text: str) -> bool:
+    """Whether ``text`` reveals the token secret in any case or encoding."""
+    if not isinstance(secret, str) or not isinstance(text, str):
+        return False
+    needle = _secret_view(secret)
+    if not needle:
+        return False
+    return any(needle in _secret_view(candidate) for candidate in _decoded_candidates(text))
 
 
 class WorkerError(Exception):
@@ -136,32 +174,18 @@ class Api:
             raise WorkerError("api_url has an invalid port") from None
         return parts.hostname, port, parts.path.rstrip("/")
 
-    def _contains_secret(self, text: str, json_escapes: bool = False) -> bool:
-        """Whether the secret is present in any case or common encoding."""
-        secret = self.token_secret.casefold()
-        views = [text, urllib.parse.unquote(text)]
-        if json_escapes:
-            views.append(
-                JSON_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
-            )
-        return any(secret in view.casefold() for view in views)
-
     def _redact(self, text: str) -> str:
         """Withhold a transport error that contains the secret in any encoding."""
-        return WITHHELD if self._contains_secret(text, json_escapes=True) else text
+        return WITHHELD if _contains_secret(self.token_secret, text) else text
 
     def _detail(self, text: str, body: bool = False) -> str:
-        """Never show a body that is not JSON, or text that contains the secret."""
+        """Show a short, readable JSON body and never raw non-JSON bytes."""
         if body:
             try:
                 value = json.loads(text)
                 text = json.dumps(value, ensure_ascii=False)
             except (TypeError, ValueError, RecursionError):
                 return NOT_JSON
-        elif self._contains_secret(text, json_escapes=True):
-            return WITHHELD
-        if self._contains_secret(text):
-            return WITHHELD
         return text[:MAX_DETAIL]
 
     def request(self, method: str, path: str, params: dict[str, Any] | None = None) -> Any:
@@ -214,25 +238,52 @@ class Api:
                 except OSError:
                     pass
 
+        parsed: Any = None
+        parsed_ok = False
+        try:
+            parsed = json.loads(text)
+            parsed_ok = True
+        except (TypeError, ValueError, RecursionError):
+            parsed_ok = False
+
+        tainted = _contains_secret(self.token_secret, reason) or _contains_secret(
+            self.token_secret, text
+        )
+        if parsed_ok:
+            try:
+                serialised = json.dumps(parsed, ensure_ascii=False)
+            except (TypeError, ValueError, RecursionError):
+                serialised = text
+            tainted = tainted or _contains_secret(self.token_secret, serialised)
+        if tainted:
+            if _contains_secret(self.token_secret, path):
+                message = (
+                    f"{method}: the response contains the token secret and was withheld"
+                )
+            else:
+                message = (
+                    f"{method} {path}: the response contains the token secret "
+                    "and was withheld"
+                )
+            raise WorkerError(message) from None
+
         if status != 200:
             detail = (
                 f"{method} {path} returned HTTP {status} "
                 f"{self._detail(reason)}: {self._detail(text, body=True)}"
             )
             raise WorkerError(detail)
-        try:
-            payload = json.loads(text)
-        except (TypeError, ValueError, RecursionError):
+        if not parsed_ok:
             raise WorkerError(
                 f"{method} {path} returned HTTP {status} {self._detail(reason)} "
                 f"with invalid JSON: {self._detail(text, body=True)}"
             ) from None
-        if not isinstance(payload, dict) or "data" not in payload:
+        if not isinstance(parsed, dict) or "data" not in parsed:
             raise WorkerError(
                 f"{method} {path} returned HTTP {status} {self._detail(reason)} "
                 f"without a data object: {self._detail(text, body=True)}"
             )
-        return payload["data"]
+        return parsed["data"]
 
 
 def validate_settings(settings: Settings) -> None:
@@ -273,21 +324,90 @@ def validate_vmid(vmid: int) -> None:
         raise WorkerError(f"refusing to touch reserved VMID {vmid}")
 
 
-def require_full_visibility(api: Api) -> None:
-    """Refuse unless the token can audit every VM path it reports."""
-    data = api.request("GET", "/access/permissions")
+def _validate_permission_map(data: Any) -> dict[str, dict[str, int]]:
+    """Require the token's complete privilege map with integer propagation flags."""
     if not isinstance(data, dict):
         raise WorkerError("the token permission map is not an object")
-    vms = data.get("/vms")
-    if not isinstance(vms, dict) or vms.get("VM.Audit") != 1:
-        raise WorkerError("the token cannot audit every VM: /vms lacks propagating VM.Audit")
+    permissions: dict[str, dict[str, int]] = {}
     for path, privileges in data.items():
-        if not isinstance(path, str):
-            raise WorkerError("the token permission map has a non-string path")
-        if path.startswith("/vms/") and (
-            not isinstance(privileges, dict) or privileges.get("VM.Audit") != 1
-        ):
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise WorkerError("the token permission map has a malformed path")
+        if not isinstance(privileges, dict):
+            raise WorkerError(f"the token permission map entry for {path} is not an object")
+        checked: dict[str, int] = {}
+        for privilege, value in privileges.items():
+            if not isinstance(privilege, str) or not privilege:
+                raise WorkerError(
+                    f"the token permission map entry for {path} has a malformed privilege"
+                )
+            if isinstance(value, bool) or not isinstance(value, int) or value not in (0, 1):
+                raise WorkerError(
+                    f"the token permission map entry for {path} has a malformed value"
+                )
+            checked[privilege] = value
+        permissions[path] = checked
+    return permissions
+
+
+def _validate_acl(entries: Any, permissions: dict[str, dict[str, int]]) -> None:
+    """Require the complete, well-formed ACL list and every guest path in the map."""
+    if not isinstance(entries, list):
+        raise WorkerError("the token ACL list is not a list")
+    if not entries:
+        raise WorkerError("the token ACL list is empty")
+    checked: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise WorkerError("the token ACL list has a malformed entry")
+        path = entry.get("path")
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise WorkerError("the token ACL list has an entry with a malformed path")
+        if entry.get("type") not in ("user", "group", "token"):
+            raise WorkerError(f"the token ACL entry for {path} has a malformed type")
+        ugid = entry.get("ugid")
+        if not isinstance(ugid, str) or not ugid:
+            raise WorkerError(f"the token ACL entry for {path} has a malformed ugid")
+        roleid = entry.get("roleid")
+        if not isinstance(roleid, str) or not roleid:
+            raise WorkerError(f"the token ACL entry for {path} has a malformed roleid")
+        propagate = entry.get("propagate")
+        if isinstance(propagate, bool) or not isinstance(propagate, int) or propagate not in (0, 1):
+            raise WorkerError(f"the token ACL entry for {path} has a malformed propagate value")
+        checked.append(entry)
+    if not any(entry["path"] in ("/vms", "/") for entry in checked):
+        raise WorkerError("the token ACL list does not include /vms")
+    if not any(entry["path"] in ("/access", "/") for entry in checked):
+        raise WorkerError("the token ACL list does not include /access")
+    for entry in checked:
+        path = entry["path"]
+        if path.startswith("/vms/"):
+            privileges = permissions.get(path)
+            if not privileges or privileges.get("VM.Audit") != 1:
+                raise WorkerError(
+                    f"the token cannot audit every VM: the ACL lists {path} "
+                    "without propagating VM.Audit"
+                )
+        if entry["roleid"] == "NoAccess" and (path == "/pool" or path.startswith("/pool/")):
+            raise WorkerError(
+                f"the token ACL has NoAccess at {path}, which can hide guests"
+            )
+
+
+def require_full_visibility(api: Api) -> None:
+    """Refuse unless the token can audit every guest and its own ACL list."""
+    data = api.request("GET", "/access/permissions")
+    permissions = _validate_permission_map(data)
+    vms = permissions.get("/vms")
+    if not vms or vms.get("VM.Audit") != 1:
+        raise WorkerError("the token cannot audit every VM: /vms lacks propagating VM.Audit")
+    access = permissions.get("/access")
+    if access is None or "Sys.Audit" not in access:
+        raise WorkerError("the token cannot audit access control: /access lacks Sys.Audit")
+    for path, privileges in permissions.items():
+        if path.startswith("/vms/") and privileges.get("VM.Audit") != 1:
             raise WorkerError(f"the token cannot audit every VM: {path} lacks propagating VM.Audit")
+    entries = api.request("GET", "/access/acl")
+    _validate_acl(entries, permissions)
 
 
 def split_tags(value: Any) -> tuple[str, ...]:
@@ -866,9 +986,15 @@ def main() -> None:
                 params["task_timeout"],
             )
     except WorkerError as exc:
-        module.fail_json(msg=str(exc))
+        message = str(exc)
+        if _contains_secret(params["token_secret"], message):
+            message = RESULT_WITHHELD
+        module.fail_json(msg=message)
         return
-    module.exit_json(changed=result["changed"], msg=result["msg"])
+    message = result["msg"]
+    if _contains_secret(params["token_secret"], message):
+        message = RESULT_WITHHELD
+    module.exit_json(changed=result["changed"], msg=message)
 
 
 if __name__ == "__main__":

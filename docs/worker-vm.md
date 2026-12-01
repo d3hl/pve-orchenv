@@ -93,10 +93,10 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
 
 `config/worker.op.env` holds only `WORKER_PVE_TOKEN_SECRET=op://<vault>/<item>/<field>`
 references. The token secret must be the UUID Proxmox issued. The module marks the
-secret `no_log`, withholds every error detail that contains it, refuses anything other
-than a UUID secret or a malformed token ID before it opens a connection, and always
-verifies TLS against `WORKER_PVE_CA_FILE`; no option weakens certificate checking. The
-tests never read `config/worker.env` or the 1Password reference file.
+secret `no_log`, withholds any response or result that contains it, refuses anything
+other than a UUID secret or a malformed token ID before it opens a connection, and
+always verifies TLS against `WORKER_PVE_CA_FILE`; no option weakens certificate
+checking. The tests never read `config/worker.env` or the 1Password reference file.
 
 ### Image staging
 
@@ -127,16 +127,27 @@ missing, appears more than once, has another size, or the storage does not list 
 The token needs these privileges. VM write privileges belong on `/vms/<worker VMID>`
 only; storage and bridge privileges are separate grants on their own paths.
 
-**Audit must be effective on the worker path.** The visibility guard reads
-`GET /access/permissions` and refuses unless the map has propagating `VM.Audit` on
-`/vms` **and** propagating `VM.Audit` on `/vms/<worker VMID>`. Proxmox replaces the
-privileges inherited from `/vms` with the ACL on `/vms/<worker VMID>`, so a write-only
-role there without `VM.Audit` hides the VM from the guard and every action refuses.
+**Audit must be effective on the worker path and the ACL list must be readable.**
+Every action first reads `GET /access/permissions` and `GET /access/acl` for the token
+itself. The guard refuses unless the map has propagating `VM.Audit` on `/vms`,
+propagating `VM.Audit` on every `/vms/<id>` it reports, and `Sys.Audit` on `/access`
+(propagation `0` is enough because the guard only reads `/access` itself). It then
+refuses unless the ACL is a complete, well-formed list with an entry at `/vms` or `/`,
+an entry at `/access` or `/`, and a permission-map entry with propagating `VM.Audit`
+for every listed `/vms/<id>` path. Proxmox replaces the privileges inherited from
+`/vms` with the ACL on `/vms/<worker VMID>`, so a write-only role there without
+`VM.Audit` hides the VM from the guard and every action refuses. Without `Sys.Audit`,
+Proxmox returns a restricted or empty ACL list, so the guard also refuses.
+
 State every grant for the owning user and for the privilege-separated token separately,
-each with propagation enabled:
+with the propagation shown:
 
 ```sh
 # Fictional values: owning user worker@pve, token worker@pve!orca, worker VMID 120.
+pveum role add OrcaWorkerAcl --privs "Sys.Audit"
+pveum acl modify /access --roles OrcaWorkerAcl --propagate 0 --users worker@pve
+pveum acl modify /access --roles OrcaWorkerAcl --propagate 0 --tokens 'worker@pve!orca'
+
 pveum role add OrcaWorkerAudit --privs "VM.Audit"
 pveum acl modify /vms --roles OrcaWorkerAudit --propagate 1 --users worker@pve
 pveum acl modify /vms --roles OrcaWorkerAudit --propagate 1 --tokens 'worker@pve!orca'
@@ -160,7 +171,16 @@ pveum acl modify /sdn/zones/localnetwork/vmbr0 --roles OrcaWorkerNet --propagate
 
 Do not grant the VM write privileges at `/vms`; keep them scoped to `/vms/<worker VMID>`.
 The image storage needs `Datastore.Audit` through `OrcaWorkerImage`, and the bridge needs
-`SDN.Use` through `OrcaWorkerNet`.
+`SDN.Use` through `OrcaWorkerNet`. The `/access` grant is read-only and only lets the
+token read its own ACL list.
+
+The proof fails closed. It refuses a missing or malformed permission map, missing
+`VM.Audit` on `/vms`, `/access` without `Sys.Audit`, a `/vms/<id>` path without
+propagating `VM.Audit`, an ACL that is not a list, is empty, has a malformed or
+incomplete entry, omits `/vms` or `/access`, lists a `/vms/<id>` path that the map does
+not show with `VM.Audit`, or contains `NoAccess` at `/pool` or below. Such overrides
+make every action refuse, because this design does not evaluate pool membership for
+the token.
 
 Before operating, check the token's own effective map instead of assuming the grants:
 
@@ -171,11 +191,12 @@ pvesh get /access/permissions --userid 'worker@pve!orca' --output-format json
 
 Without `--userid`, `pvesh` shows the caller's permissions, not the token's.
 `/access/permissions` must list `/vms` and `/vms/<worker VMID>` with `VM.Audit` set to
-`1`.
+`1`, and `/access` with `Sys.Audit` present (`0` or `1`).
 
 | Call | Minimum privilege |
 |---|---|
 | `GET /access/permissions` | none (the token reads its own permissions) |
+| `GET /access/acl` | `Sys.Audit` on `/access`; the list is read-only |
 | `GET /nodes/{node}/qemu` and `/nodes/{node}/lxc` | `VM.Audit` on `/vms`, propagating |
 | `GET /nodes/{node}/qemu/{vmid}/config` and `/nodes/{node}/lxc/{vmid}/config` | `VM.Audit` on `/vms`, propagating |
 | `GET /nodes/{node}/storage/{storage}/status` | `Datastore.Audit` on the image storage |
@@ -223,9 +244,11 @@ pveum acl modify /vms/120 --roles OrcaWorkerVm --propagate 1 --tokens 'worker@pv
 ```
 
 `destroy` removes the VM together with its own ACLs, so only the `/vms/<worker VMID>`
-grants are gone; the storage and bridge grants survive and `provision` uses them to
-create the replacement. Restore the worker path's `VM.Audit` and VM write privileges
-before rerunning `provision`; the audit grant on `/vms` is not affected.
+grants are gone; the `/vms`, `/access`, storage and bridge grants survive. The
+`/access` grant survives `destroy` for the user and the token, so the ACL list stays
+readable for the replacement. `provision` uses the storage and bridge grants to create
+the replacement. Restore the worker path's `VM.Audit` and VM write privileges before
+rerunning `provision`; the audit grant on `/vms` is not affected.
 
 ### An interrupted create
 
@@ -235,14 +258,13 @@ lock. Inspect the node's task list and the partial VM by hand (`qm status 120`,
 `qm config 120`, `pvesh get /nodes/pve1/qemu/120/config`), wait for the lock to clear,
 and if the VM cannot be repaired, destroy that exact VM by hand after checking its VMID,
 name and tag, restore the grants on `/vms/<worker VMID>` as in the rebuild steps (the
-deletion removes them), then rerun `provision`.
+deletion removes them; the `/access` grant survives), then rerun `provision`.
 
 ### Lifecycle limits
 
-- A `NoAccess` ACL on a single guest is not visible in the token's permission dump, so
-  the visibility check cannot detect it. Do not use per-guest `NoAccess` overrides for
-  this token; withhold audit at `/vms` instead, and keep write privileges at
-  `/vms/<worker VMID>`.
+- A `NoAccess` ACL at `/pool` or below makes every action refuse, regardless of the
+  principal or the pool membership. Remove such an override instead of relying on it;
+  keep write privileges at `/vms/<worker VMID>`.
 - The operator runs one lifecycle command at a time. No lock enforces that; two
   concurrent runs could race.
 - A VM started outside the playbook bypasses the e2e, `onboot` and memory checks.
