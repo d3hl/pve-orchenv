@@ -5,8 +5,8 @@
 The module talks to the Proxmox API with the standard library only. TLS is always
 verified against the CA file at ``ca_file``: the SSL context keeps hostname checking
 and ``CERT_REQUIRED``, redirects are never followed and no proxy is consulted. The API
-token secret comes from the play's environment lookup, is ``no_log`` and is redacted
-from every error this module reports.
+token secret comes from the play's environment lookup, is ``no_log`` and any error
+detail that contains it is withheld.
 
 Every action first proves that the token can see every guest, then finds the worker VM
 by VMID, name and the ``orca-worker`` tag. An existing VM is only changed when the
@@ -40,7 +40,9 @@ GIB = 1024 * MIB
 
 VOLID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]*:import/[A-Za-z0-9._+-]+\.(?:qcow2|raw)$")
 TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*![A-Za-z0-9][A-Za-z0-9._-]*$")
-SECRET_RE = re.compile(r"^[\x21-\x7e]+$")
+SECRET_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 STORAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,62}$")
@@ -54,6 +56,9 @@ ALLOWED_DEVICE_KEYS = frozenset({"scsi0", "ide2", "net0", "serial0"})
 FORBIDDEN_KEYS = ("cicustom", "args", "hookscript", "template")
 SIZE_UNITS = {"M": MIB, "G": GIB, "T": 1024 * GIB}
 MAX_DETAIL = 300
+WITHHELD = "<withheld: contains the token secret>"
+NOT_JSON = "<body is not JSON>"
+JSON_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
 class WorkerError(Exception):
@@ -104,20 +109,12 @@ class Api:
         if not isinstance(token_id, str) or not TOKEN_ID_RE.fullmatch(token_id):
             raise WorkerError("token_id must look like <user>@<realm>!<tokenname>")
         if not isinstance(token_secret, str) or not SECRET_RE.fullmatch(token_secret):
-            raise WorkerError(
-                "token_secret must be one or more printable ASCII characters without spaces"
-            )
+            raise WorkerError("token_secret must be a UUID")
         self.host, self.port, self.prefix = self._parse_url(url)
         self.ca_file = ca_file
         self.token_id = token_id
         self.token_secret = token_secret
         self.timeout = timeout
-        forms = {
-            token_secret,
-            urllib.parse.quote(token_secret, safe=""),
-            urllib.parse.quote_plus(token_secret),
-        }
-        self._secret_forms = sorted((form for form in forms if form), key=len, reverse=True)
 
     @staticmethod
     def _parse_url(url: str) -> tuple[str, int | None, str]:
@@ -139,14 +136,33 @@ class Api:
             raise WorkerError("api_url has an invalid port") from None
         return parts.hostname, port, parts.path.rstrip("/")
 
-    def _redact(self, text: str) -> str:
-        for form in self._secret_forms:
-            text = text.replace(form, "<redacted>")
-        return text
+    def _contains_secret(self, text: str, json_escapes: bool = False) -> bool:
+        """Whether the secret is present in any case or common encoding."""
+        secret = self.token_secret.casefold()
+        views = [text, urllib.parse.unquote(text)]
+        if json_escapes:
+            views.append(
+                JSON_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
+            )
+        return any(secret in view.casefold() for view in views)
 
-    def _detail(self, text: str) -> str:
-        """Redact every complete secret form, then bound the displayed length."""
-        return self._redact(text)[:MAX_DETAIL]
+    def _redact(self, text: str) -> str:
+        """Withhold a transport error that contains the secret in any encoding."""
+        return WITHHELD if self._contains_secret(text, json_escapes=True) else text
+
+    def _detail(self, text: str, body: bool = False) -> str:
+        """Never show a body that is not JSON, or text that contains the secret."""
+        if body:
+            try:
+                value = json.loads(text)
+                text = json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError, RecursionError):
+                return NOT_JSON
+        elif self._contains_secret(text, json_escapes=True):
+            return WITHHELD
+        if self._contains_secret(text):
+            return WITHHELD
+        return text[:MAX_DETAIL]
 
     def request(self, method: str, path: str, params: dict[str, Any] | None = None) -> Any:
         """Run one API request and return the JSON ``data`` value."""
@@ -201,20 +217,20 @@ class Api:
         if status != 200:
             detail = (
                 f"{method} {path} returned HTTP {status} "
-                f"{self._detail(reason)}: {self._detail(text)}"
+                f"{self._detail(reason)}: {self._detail(text, body=True)}"
             )
             raise WorkerError(detail)
         try:
             payload = json.loads(text)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             raise WorkerError(
                 f"{method} {path} returned HTTP {status} {self._detail(reason)} "
-                f"with invalid JSON: {self._detail(text)}"
+                f"with invalid JSON: {self._detail(text, body=True)}"
             ) from None
         if not isinstance(payload, dict) or "data" not in payload:
             raise WorkerError(
                 f"{method} {path} returned HTTP {status} {self._detail(reason)} "
-                f"without a data object: {self._detail(text)}"
+                f"without a data object: {self._detail(text, body=True)}"
             )
         return payload["data"]
 

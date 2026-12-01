@@ -92,8 +92,9 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
 ```
 
 `config/worker.op.env` holds only `WORKER_PVE_TOKEN_SECRET=op://<vault>/<item>/<field>`
-references. The module marks the secret `no_log`, redacts it from every error, refuses
-an empty or malformed secret or token ID before it opens a connection, and always
+references. The token secret must be the UUID Proxmox issued. The module marks the
+secret `no_log`, withholds every error detail that contains it, refuses anything other
+than a UUID secret or a malformed token ID before it opens a connection, and always
 verifies TLS against `WORKER_PVE_CA_FILE`; no option weakens certificate checking. The
 tests never read `config/worker.env` or the 1Password reference file.
 
@@ -123,15 +124,16 @@ missing, appears more than once, has another size, or the storage does not list 
 
 ### Minimum token privileges
 
-The token needs these privileges; write privileges belong on `/vms/<worker VMID>` only.
+The token needs these privileges. VM write privileges belong on `/vms/<worker VMID>`
+only; storage and bridge privileges are separate grants on their own paths.
 
 **Audit must be effective on the worker path.** The visibility guard reads
 `GET /access/permissions` and refuses unless the map has propagating `VM.Audit` on
 `/vms` **and** propagating `VM.Audit` on `/vms/<worker VMID>`. Proxmox replaces the
 privileges inherited from `/vms` with the ACL on `/vms/<worker VMID>`, so a write-only
 role there without `VM.Audit` hides the VM from the guard and every action refuses.
-State the grant for the owning user and for the privilege-separated token separately,
-each with propagation enabled, next to the propagating audit on `/vms`:
+State every grant for the owning user and for the privilege-separated token separately,
+each with propagation enabled:
 
 ```sh
 # Fictional values: owning user worker@pve, token worker@pve!orca, worker VMID 120.
@@ -139,22 +141,35 @@ pveum role add OrcaWorkerAudit --privs "VM.Audit"
 pveum acl modify /vms --roles OrcaWorkerAudit --propagate 1 --users worker@pve
 pveum acl modify /vms --roles OrcaWorkerAudit --propagate 1 --tokens 'worker@pve!orca'
 
-pveum role add OrcaWorkerVm --privs "VM.Audit,VM.Allocate,VM.Config.Disk,VM.Config.CDROM,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.Config.HWType,VM.Config.Cloudinit,VM.PowerMgmt,Datastore.AllocateSpace"
+pveum role add OrcaWorkerVm --privs "VM.Audit,VM.Allocate,VM.Config.Disk,VM.Config.CDROM,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.Config.HWType,VM.Config.Cloudinit,VM.PowerMgmt"
 pveum acl modify /vms/120 --roles OrcaWorkerVm --propagate 1 --users worker@pve
 pveum acl modify /vms/120 --roles OrcaWorkerVm --propagate 1 --tokens 'worker@pve!orca'
+
+pveum role add OrcaWorkerDisk --privs "Datastore.AllocateSpace"
+pveum acl modify /storage/local-lvm --roles OrcaWorkerDisk --propagate 1 --users worker@pve
+pveum acl modify /storage/local-lvm --roles OrcaWorkerDisk --propagate 1 --tokens 'worker@pve!orca'
+
+pveum role add OrcaWorkerImage --privs "Datastore.Audit"
+pveum acl modify /storage/local --roles OrcaWorkerImage --propagate 1 --users worker@pve
+pveum acl modify /storage/local --roles OrcaWorkerImage --propagate 1 --tokens 'worker@pve!orca'
+
+pveum role add OrcaWorkerNet --privs "SDN.Use"
+pveum acl modify /sdn/zones/localnetwork/vmbr0 --roles OrcaWorkerNet --propagate 1 --users worker@pve
+pveum acl modify /sdn/zones/localnetwork/vmbr0 --roles OrcaWorkerNet --propagate 1 --tokens 'worker@pve!orca'
 ```
 
-Do not grant these write privileges at `/vms`; keep them scoped to `/vms/<worker VMID>`.
-The image storage also needs `Datastore.Audit` for the token, and the bridge needs
-`SDN.Use`.
+Do not grant the VM write privileges at `/vms`; keep them scoped to `/vms/<worker VMID>`.
+The image storage needs `Datastore.Audit` through `OrcaWorkerImage`, and the bridge needs
+`SDN.Use` through `OrcaWorkerNet`.
 
-Before operating, check the effective map instead of assuming the grants:
+Before operating, check the token's own effective map instead of assuming the grants:
 
 ```sh
 pveum user token permissions worker@pve orca
-pvesh get /access/permissions --output-format json
+pvesh get /access/permissions --userid 'worker@pve!orca' --output-format json
 ```
 
+Without `--userid`, `pvesh` shows the caller's permissions, not the token's.
 `/access/permissions` must list `/vms` and `/vms/<worker VMID>` with `VM.Audit` set to
 `1`.
 
@@ -207,9 +222,10 @@ pveum acl modify /vms/120 --roles OrcaWorkerVm --propagate 1 --users worker@pve
 pveum acl modify /vms/120 --roles OrcaWorkerVm --propagate 1 --tokens 'worker@pve!orca'
 ```
 
-`destroy` removes the VM together with its own ACLs, so `provision` cannot create the
-replacement at `/vms/<worker VMID>` until those grants exist again. The audit grant on
-`/vms` is not affected, but the worker path's `VM.Audit` and write privileges are gone.
+`destroy` removes the VM together with its own ACLs, so only the `/vms/<worker VMID>`
+grants are gone; the storage and bridge grants survive and `provision` uses them to
+create the replacement. Restore the worker path's `VM.Audit` and VM write privileges
+before rerunning `provision`; the audit grant on `/vms` is not affected.
 
 ### An interrupted create
 
