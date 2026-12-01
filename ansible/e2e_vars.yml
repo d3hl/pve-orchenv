@@ -7,6 +7,9 @@ e2e_token_id: "{{ lookup('ansible.builtin.ini', 'E2E_PVE_TOKEN_ID type=propertie
 e2e_node: "{{ lookup('ansible.builtin.ini', 'E2E_NODE type=properties file=' ~ e2e_env_file) }}"
 e2e_storage: "{{ lookup('ansible.builtin.ini', 'E2E_STORAGE type=properties file=' ~ e2e_env_file) }}"
 e2e_bridge: "{{ lookup('ansible.builtin.ini', 'E2E_BRIDGE type=properties file=' ~ e2e_env_file) }}"
+# E2E_WORKER_VMID: the worker VM's VMID. Empty (or anything but a plain number or none)
+# refuses every e2e VM start, none skips the check, a number is checked before each start.
+e2e_worker_vmid: "{{ lookup('ansible.builtin.ini', 'E2E_WORKER_VMID type=properties file=' ~ e2e_env_file) }}"
 e2e_boot_host: "{{ lookup('ansible.builtin.ini', 'BOOTSERVER_HOST type=properties file=' ~ e2e_env_file) }}"
 e2e_boot_port: "{{ lookup('ansible.builtin.ini', 'BOOTSERVER_HTTP_PORT type=properties file=' ~ e2e_env_file) }}"
 e2e_boot_url: "http://{{ e2e_boot_host }}:{{ e2e_boot_port }}"
