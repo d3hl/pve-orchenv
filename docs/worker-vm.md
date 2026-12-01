@@ -83,15 +83,17 @@ WORKER_NAMESERVER=192.0.2.53
 ```
 
 The token secret is **not** in that file. Store it in 1Password and let `op run` inject
-it as `WORKER_PVE_TOKEN_SECRET`:
+it as `WORKER_PVE_TOKEN_SECRET`, keeping `ANSIBLE_CONFIG` in the environment:
 
 ```sh
-op run --env-file=config/worker.op.env -- \
+ANSIBLE_CONFIG=ansible/ansible.cfg \
+  op run --env-file=config/worker.op.env -- \
   ansible-playbook ansible/worker.yml -i localhost, -e worker_action=provision
 ```
 
 `config/worker.op.env` holds only `WORKER_PVE_TOKEN_SECRET=op://<vault>/<item>/<field>`
-references. The module marks the secret `no_log`, redacts it from every error, and always
+references. The module marks the secret `no_log`, redacts it from every error, refuses
+an empty or malformed secret or token ID before it opens a connection, and always
 verifies TLS against `WORKER_PVE_CA_FILE`; no option weakens certificate checking. The
 tests never read `config/worker.env` or the 1Password reference file.
 
@@ -123,6 +125,39 @@ missing, appears more than once, has another size, or the storage does not list 
 
 The token needs these privileges; write privileges belong on `/vms/<worker VMID>` only.
 
+**Audit must be effective on the worker path.** The visibility guard reads
+`GET /access/permissions` and refuses unless the map has propagating `VM.Audit` on
+`/vms` **and** propagating `VM.Audit` on `/vms/<worker VMID>`. Proxmox replaces the
+privileges inherited from `/vms` with the ACL on `/vms/<worker VMID>`, so a write-only
+role there without `VM.Audit` hides the VM from the guard and every action refuses.
+State the grant for the owning user and for the privilege-separated token separately,
+each with propagation enabled, next to the propagating audit on `/vms`:
+
+```sh
+# Fictional values: owning user worker@pve, token worker@pve!orca, worker VMID 120.
+pveum role add OrcaWorkerAudit --privs "VM.Audit"
+pveum acl modify /vms --roles OrcaWorkerAudit --propagate 1 --users worker@pve
+pveum acl modify /vms --roles OrcaWorkerAudit --propagate 1 --tokens 'worker@pve!orca'
+
+pveum role add OrcaWorkerVm --privs "VM.Audit,VM.Allocate,VM.Config.Disk,VM.Config.CDROM,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.Config.HWType,VM.Config.Cloudinit,VM.PowerMgmt,Datastore.AllocateSpace"
+pveum acl modify /vms/120 --roles OrcaWorkerVm --propagate 1 --users worker@pve
+pveum acl modify /vms/120 --roles OrcaWorkerVm --propagate 1 --tokens 'worker@pve!orca'
+```
+
+Do not grant these write privileges at `/vms`; keep them scoped to `/vms/<worker VMID>`.
+The image storage also needs `Datastore.Audit` for the token, and the bridge needs
+`SDN.Use`.
+
+Before operating, check the effective map instead of assuming the grants:
+
+```sh
+pveum user token permissions worker@pve orca
+pvesh get /access/permissions --output-format json
+```
+
+`/access/permissions` must list `/vms` and `/vms/<worker VMID>` with `VM.Audit` set to
+`1`.
+
 | Call | Minimum privilege |
 |---|---|
 | `GET /access/permissions` | none (the token reads its own permissions) |
@@ -141,25 +176,40 @@ No `Sys.AccessNetwork` privilege is needed or requested.
 
 ### Commands
 
-Run from the repository root with the operator's environment file in place:
+Run from the repository root with the operator's environment file in place. Every
+command injects the secret through `op run` and keeps `ANSIBLE_CONFIG`:
 
 ```sh
 ANSIBLE_CONFIG=ansible/ansible.cfg \
+  op run --env-file=config/worker.op.env -- \
   ansible-playbook ansible/worker.yml -i localhost, -e worker_action=provision
 
 ANSIBLE_CONFIG=ansible/ansible.cfg \
+  op run --env-file=config/worker.op.env -- \
   ansible-playbook ansible/worker.yml -i localhost, -e worker_action=start
 
 ANSIBLE_CONFIG=ansible/ansible.cfg \
+  op run --env-file=config/worker.op.env -- \
   ansible-playbook ansible/worker.yml -i localhost, \
-  -e worker_action=destroy -e worker_confirm=orca-worker
+  -e worker_action=destroy -e worker_confirm=<worker name>
 ```
 
-`destroy` refuses unless `worker_confirm` equals the VM name (`WORKER_NAME`), and it
-refuses a VM that is not stopped: shut the guest down from inside it first.
+`destroy` refuses unless `worker_confirm` equals the VM name (`WORKER_NAME`, for
+example `orca-worker`), and it refuses a VM that is not stopped: shut the guest down
+from inside it first.
 
-To rebuild the worker VM, shut it down, then run `destroy`, `provision` and `start` in
-that order.
+To rebuild the worker VM, shut it down, then run `destroy`, restore the grants on
+`/vms/<worker VMID>`, and run `provision` and `start` in that order:
+
+```sh
+# Fictional values again: token worker@pve!orca, owning user worker@pve, VMID 120.
+pveum acl modify /vms/120 --roles OrcaWorkerVm --propagate 1 --users worker@pve
+pveum acl modify /vms/120 --roles OrcaWorkerVm --propagate 1 --tokens 'worker@pve!orca'
+```
+
+`destroy` removes the VM together with its own ACLs, so `provision` cannot create the
+replacement at `/vms/<worker VMID>` until those grants exist again. The audit grant on
+`/vms` is not affected, but the worker path's `VM.Audit` and write privileges are gone.
 
 ### An interrupted create
 
@@ -168,13 +218,15 @@ interrupted, a rerun finds the existing VM and refuses while it is locked, repor
 lock. Inspect the node's task list and the partial VM by hand (`qm status 120`,
 `qm config 120`, `pvesh get /nodes/pve1/qemu/120/config`), wait for the lock to clear,
 and if the VM cannot be repaired, destroy that exact VM by hand after checking its VMID,
-name and tag, then rerun `provision`.
+name and tag, restore the grants on `/vms/<worker VMID>` as in the rebuild steps (the
+deletion removes them), then rerun `provision`.
 
 ### Lifecycle limits
 
 - A `NoAccess` ACL on a single guest is not visible in the token's permission dump, so
   the visibility check cannot detect it. Do not use per-guest `NoAccess` overrides for
-  this token; grant or withhold access at `/vms` instead.
+  this token; withhold audit at `/vms` instead, and keep write privileges at
+  `/vms/<worker VMID>`.
 - The operator runs one lifecycle command at a time. No lock enforces that; two
   concurrent runs could race.
 - A VM started outside the playbook bypasses the e2e, `onboot` and memory checks.

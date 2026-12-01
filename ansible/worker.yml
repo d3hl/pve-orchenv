@@ -1,12 +1,12 @@
 ---
 # Operator-only: provision, start or destroy the single worker VM.
-# Usage (from the repo root):
-#   ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook ansible/worker.yml -i localhost, -e worker_action=provision
-#   ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook ansible/worker.yml -i localhost, -e worker_action=start
-#   ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook ansible/worker.yml -i localhost, \
-#     -e worker_action=destroy -e worker_confirm=<worker name>
+# Usage (from the repo root), with the token secret injected by 1Password:
+#   ANSIBLE_CONFIG=ansible/ansible.cfg op run --env-file=config/worker.op.env -- \
+#     ansible-playbook ansible/worker.yml -i localhost, -e worker_action=provision
+#   ... -e worker_action=start
+#   ... -e worker_action=destroy -e worker_confirm=<worker name>
 # Values come from the gitignored config/worker.env; the token secret comes from
-# WORKER_PVE_TOKEN_SECRET in the environment (for example through `op run`).
+# WORKER_PVE_TOKEN_SECRET in the environment (through `op run`).
 # Only the operator runs this playbook; no automated workflow does.
 - name: Manage the worker VM
   hosts: localhost

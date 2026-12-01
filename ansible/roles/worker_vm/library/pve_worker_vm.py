@@ -39,6 +39,8 @@ MIB = 1024 * 1024
 GIB = 1024 * MIB
 
 VOLID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]*:import/[A-Za-z0-9._+-]+\.(?:qcow2|raw)$")
+TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*![A-Za-z0-9][A-Za-z0-9._-]*$")
+SECRET_RE = re.compile(r"^[\x21-\x7e]+$")
 NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 STORAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,62}$")
@@ -51,6 +53,7 @@ DEVICE_KEY_RE = re.compile(
 ALLOWED_DEVICE_KEYS = frozenset({"scsi0", "ide2", "net0", "serial0"})
 FORBIDDEN_KEYS = ("cicustom", "args", "hookscript", "template")
 SIZE_UNITS = {"M": MIB, "G": GIB, "T": 1024 * GIB}
+MAX_DETAIL = 300
 
 
 class WorkerError(Exception):
@@ -98,6 +101,12 @@ class Api:
         token_secret: str,
         timeout: float = 30,
     ) -> None:
+        if not isinstance(token_id, str) or not TOKEN_ID_RE.fullmatch(token_id):
+            raise WorkerError("token_id must look like <user>@<realm>!<tokenname>")
+        if not isinstance(token_secret, str) or not SECRET_RE.fullmatch(token_secret):
+            raise WorkerError(
+                "token_secret must be one or more printable ASCII characters without spaces"
+            )
         self.host, self.port, self.prefix = self._parse_url(url)
         self.ca_file = ca_file
         self.token_id = token_id
@@ -134,6 +143,10 @@ class Api:
         for form in self._secret_forms:
             text = text.replace(form, "<redacted>")
         return text
+
+    def _detail(self, text: str) -> str:
+        """Redact every complete secret form, then bound the displayed length."""
+        return self._redact(text)[:MAX_DETAIL]
 
     def request(self, method: str, path: str, params: dict[str, Any] | None = None) -> Any:
         """Run one API request and return the JSON ``data`` value."""
@@ -186,23 +199,22 @@ class Api:
                     pass
 
         if status != 200:
-            detail = self._redact(f"{method} {path} returned HTTP {status} {reason[:300]}: {text[:300]}")
+            detail = (
+                f"{method} {path} returned HTTP {status} "
+                f"{self._detail(reason)}: {self._detail(text)}"
+            )
             raise WorkerError(detail)
         try:
             payload = json.loads(text)
         except (TypeError, ValueError):
             raise WorkerError(
-                self._redact(
-                    f"{method} {path} returned HTTP {status} {reason[:300]} "
-                    f"with invalid JSON: {text[:300]}"
-                )
+                f"{method} {path} returned HTTP {status} {self._detail(reason)} "
+                f"with invalid JSON: {self._detail(text)}"
             ) from None
         if not isinstance(payload, dict) or "data" not in payload:
             raise WorkerError(
-                self._redact(
-                    f"{method} {path} returned HTTP {status} {reason[:300]} "
-                    f"without a data object: {text[:300]}"
-                )
+                f"{method} {path} returned HTTP {status} {self._detail(reason)} "
+                f"without a data object: {self._detail(text)}"
             )
         return payload["data"]
 
@@ -384,6 +396,39 @@ def _disk_size(value: str) -> int | None:
     return None
 
 
+def _volume_part(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.split(",", 1)[0]
+
+
+def _volume_patterns(settings: Settings, kind: str) -> tuple[re.Pattern[str], ...]:
+    """Anchored block and directory names Proxmox gives this VM's own volumes."""
+    storage = re.escape(settings.storage)
+    vmid = re.escape(str(settings.vmid))
+    if kind == "disk":
+        return (
+            re.compile(rf"^{storage}:vm-{vmid}-disk-[0-9]+$"),
+            re.compile(rf"^{storage}:{vmid}/vm-{vmid}-disk-[0-9]+\.(?:qcow2|raw)$"),
+        )
+    return (
+        re.compile(rf"^{storage}:vm-{vmid}-cloudinit$"),
+        re.compile(rf"^{storage}:{vmid}/vm-{vmid}-cloudinit\.(?:qcow2|raw)$"),
+    )
+
+
+def disk_volume_owned(settings: Settings, value: Any) -> bool:
+    """Whether ``value`` is this VM's own disk volume on its own storage."""
+    volume = _volume_part(value)
+    return any(pattern.fullmatch(volume) for pattern in _volume_patterns(settings, "disk"))
+
+
+def cloudinit_volume_owned(settings: Settings, value: Any) -> bool:
+    """Whether ``value`` is this VM's own cloud-init drive on its own storage."""
+    volume = _volume_part(value)
+    return any(pattern.fullmatch(volume) for pattern in _volume_patterns(settings, "cloudinit"))
+
+
 def drift(settings: Settings, config: dict, stopped: bool) -> tuple[dict[str, str], bool, list[str]]:
     """Compare a VM config with the desired worker VM and classify the differences."""
     fixes: dict[str, str] = {}
@@ -418,21 +463,18 @@ def drift(settings: Settings, config: dict, stopped: bool) -> tuple[dict[str, st
     fix("ciupgrade", _text(config.get("ciupgrade")) == "0", "0")
 
     scsi0 = config.get("scsi0")
-    if not isinstance(scsi0, str) or ":" not in scsi0.split(",", 1)[0]:
+    if not disk_volume_owned(settings, scsi0):
         errors.append("scsi0")
     else:
-        if scsi0.split(",", 1)[0].split(":", 1)[0] != settings.storage:
+        size = _disk_size(scsi0)
+        if size is None or size > DISK_GIB * GIB:
             errors.append("scsi0")
-        else:
-            size = _disk_size(scsi0)
-            if size is None or size > DISK_GIB * GIB:
-                errors.append("scsi0")
-            elif size < DISK_GIB * GIB:
-                grow = True
+        elif size < DISK_GIB * GIB:
+            grow = True
 
     ide2 = config.get("ide2")
-    volume = ide2.split(",", 1)[0] if isinstance(ide2, str) else ""
-    if not (volume.startswith(f"{settings.storage}:") and "cloudinit" in volume):
+    ide2_options = ide2.split(",")[1:] if isinstance(ide2, str) else []
+    if not cloudinit_volume_owned(settings, ide2) or "media=cdrom" not in ide2_options:
         errors.append("ide2")
 
     net0 = config.get("net0")

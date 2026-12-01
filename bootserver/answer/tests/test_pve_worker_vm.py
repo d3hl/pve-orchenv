@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import http.client
 import importlib.util
 import ipaddress
 import json
@@ -37,7 +38,7 @@ E2E_VARS = REPO / "ansible" / "e2e_vars.yml"
 MIB = 1024 * 1024
 
 TOKEN_ID = "worker@pve!orca"
-TOKEN_SECRET = "test-secret-+/=value"
+TOKEN_SECRET = "Q7x+/=Zp9kLmN3rT"
 
 NAME = "orca-worker-vm"
 VMID = 120
@@ -51,6 +52,64 @@ SSH_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFictionalWorkerTestKey orca@exam
 CIDR = "192.0.2.20/24"
 GATEWAY = "192.0.2.1"
 NAMESERVER = "192.0.2.53"
+
+# The raw secret and the two forms urllib can produce. TOKEN_SECRET has no
+# whitespace but contains '/', '+' and '=', all of which quoting changes.
+SECRET_FORMS = (
+    TOKEN_SECRET,
+    urllib.parse.quote(TOKEN_SECRET, safe=""),
+    urllib.parse.quote_plus(TOKEN_SECRET),
+)
+
+# What Proxmox requires to create a VM; the fake's ACL model enforces it.
+CREATE_PRIVILEGES = (
+    "VM.Allocate",
+    "VM.Config.CDROM",
+    "VM.Config.CPU",
+    "VM.Config.Cloudinit",
+    "VM.Config.Disk",
+    "VM.Config.HWType",
+    "VM.Config.Memory",
+    "VM.Config.Network",
+    "VM.Config.Options",
+)
+
+WORKER_PATH = f"/vms/{VMID}"
+
+ACTION_NAMES = ["provision", "start", "destroy"]
+
+
+def secret_fragments():
+    """Every six-character window of every secret form."""
+    return [
+        form[index : index + 6]
+        for form in SECRET_FORMS
+        for index in range(len(form) - 5)
+    ]
+
+
+def assert_no_secret(text):
+    """No complete form and no fragment of six or more characters may appear."""
+    for form in SECRET_FORMS:
+        assert form not in text, f"complete secret form leaked: {form!r}"
+    for fragment in secret_fragments():
+        assert fragment not in text, f"secret fragment leaked: {fragment!r}"
+
+
+def rendered_error(info):
+    """The message and the traceback the operator would see."""
+    return str(info.value) + "\n" + "".join(traceback.format_exception(info.value))
+
+
+def straddled(form):
+    """Place ``form`` so that character 300 falls ten characters inside it."""
+    return "P" * 290 + form + "y" * 40
+
+
+def json_straddling(form):
+    """A valid JSON body whose 300th character falls inside ``form``."""
+    prefix = '{"value":"'
+    return prefix + "P" * (290 - len(prefix)) + form + "y" * 40 + '"}'
 
 
 def load_module():
@@ -193,6 +252,14 @@ class QuietServer(ThreadingHTTPServer):
         pass
 
 
+def default_acl():
+    """The token's ACLs: audit everywhere, writes on the worker VM path only."""
+    worker = {privilege: 1 for privilege in CREATE_PRIVILEGES}
+    worker["VM.Audit"] = 1
+    worker["VM.PowerMgmt"] = 1
+    return {"/vms": {"VM.Audit": 1}, WORKER_PATH: worker}
+
+
 class FakePve:
     """In-memory Proxmox API with injectable failures and a request log."""
 
@@ -212,7 +279,7 @@ class FakePve:
                 {"volid": IMAGE_VOLID, "size": IMAGE_SIZE, "content": "import"}
             ]
         }
-        self.permissions = {"/vms": {"VM.Audit": 1}}
+        self.acl = default_acl()
         self.tasks = {}
         self.task_serial = 0
         self.next_task_states = []
@@ -252,6 +319,36 @@ class FakePve:
     @property
     def url(self):
         return f"https://127.0.0.1:{self.port}"
+
+    @property
+    def permissions(self):
+        """The effective map Proxmox reports: a child ACL replaces inherited privileges."""
+        if not isinstance(self.acl, dict):
+            return self.acl
+        effective = {}
+        for path, privileges in self.acl.items():
+            effective[path] = dict(privileges)
+        return effective
+
+    @permissions.setter
+    def permissions(self, value):
+        if isinstance(value, dict):
+            self.acl = {path: dict(privileges) for path, privileges in value.items()}
+        else:
+            self.acl = value
+
+    def privileges_for(self, path):
+        """The privileges effective at ``path``: its ACL, else the nearest ancestor's."""
+        if not isinstance(self.acl, dict):
+            return {}
+        if path in self.acl:
+            return dict(self.acl[path])
+        parent = path
+        while "/" in parent:
+            parent = parent.rsplit("/", 1)[0]
+            if parent in self.acl:
+                return dict(self.acl[parent])
+        return {}
 
     def close(self):
         self.httpd.shutdown()
@@ -375,9 +472,20 @@ class FakePve:
 
         if method == "POST" and path == f"/nodes/{self.node}/qemu":
             vmid = int(form["vmid"])
+            granted = self.privileges_for(f"/vms/{vmid}")
+            missing = [
+                privilege for privilege in CREATE_PRIVILEGES if granted.get(privilege) != 1
+            ]
+            if missing:
+                return 403, {
+                    "data": None,
+                    "errors": {"privileges": "missing " + ", ".join(missing)},
+                }
             storage = form["scsi0"].split(":", 1)[0]
             config = {key: value for key, value in form.items() if key != "vmid"}
+            # Proxmox resolves the create-time shorthand to the VM's own volumes.
             config["scsi0"] = f"{storage}:vm-{vmid}-disk-0"
+            config["ide2"] = f"{storage}:vm-{vmid}-cloudinit,media=cdrom"
             config["digest"] = "digest-created"
             self.configs["qemu"][vmid] = config
             self.guests["qemu"][vmid] = {
@@ -412,11 +520,6 @@ class FakePve:
                 return error.get("status", 500), error.get("body", {})
             return 200, {"data": state}
 
-        if method == "DELETE" and path == f"/nodes/{self.node}/qemu/{VMID}":
-            self.guests["qemu"].pop(VMID, None)
-            self.configs["qemu"].pop(VMID, None)
-            return 200, {"data": self.new_task()}
-
         match = re.fullmatch(r"/nodes/([^/]+)/qemu/(\d+)", path)
         if match and method == "DELETE":
             node, raw_vmid = match.groups()
@@ -425,6 +528,8 @@ class FakePve:
                 return 404, {"data": None}
             self.guests["qemu"].pop(vmid, None)
             self.configs["qemu"].pop(vmid, None)
+            # Proxmox removes the VM's own ACLs together with the VM.
+            self.acl.pop(f"/vms/{vmid}", None)
             return 200, {"data": self.new_task()}
 
         match = re.fullmatch(r"/nodes/([^/]+)/storage/([^/]+)/status", path)
@@ -588,12 +693,12 @@ def test_missing_data_key_is_refused(fake, certs):
 
 
 def test_newline_secret_never_reaches_the_message(fake, certs):
-    api = mod.Api(fake.url, str(certs.ca), TOKEN_ID, "bad\nsecret")
+    secret = "bad\nsecret-4f7a"
     with pytest.raises(mod.WorkerError) as info:
-        api.request("GET", "/access/permissions")
-    rendered = str(info.value) + traceback.format_exc()
-    assert "bad" not in rendered
-    assert "secret" not in rendered
+        mod.Api(fake.url, str(certs.ca), TOKEN_ID, secret)
+    rendered = rendered_error(info)
+    assert secret not in rendered
+    assert "4f7a" not in rendered
     assert fake.log == []
 
 
@@ -608,10 +713,101 @@ def test_echoed_secret_is_redacted(fake, certs):
     api = make_api(fake, certs)
     with pytest.raises(mod.WorkerError) as info:
         api.request("GET", "/access/permissions")
-    rendered = str(info.value) + traceback.format_exc()
+    assert_no_secret(rendered_error(info))
+
+
+def test_invalid_header_value_hides_the_secret(fake, certs, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise ValueError(f"invalid header value PVEAPIToken={TOKEN_ID}={TOKEN_SECRET}")
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "request", refuse)
+    api = make_api(fake, certs)
+    with pytest.raises(mod.WorkerError) as info:
+        api.request("GET", "/access/permissions")
+    rendered = rendered_error(info)
+    assert_no_secret(rendered)
+    assert "invalid header value" not in rendered
+    assert fake.log == []
+
+
+@pytest.mark.parametrize("kind", ["http_error", "invalid_json", "missing_data"])
+@pytest.mark.parametrize("form", SECRET_FORMS)
+def test_truncation_never_leaves_a_secret_fragment(fake, certs, kind, form):
+    detail = straddled(form)
+    if kind == "http_error":
+        fake.default_error = {"status": 500, "reason": detail, "body": detail}
+    elif kind == "invalid_json":
+        fake.default_error = {"status": 200, "body": detail}
+    else:
+        fake.default_error = {"status": 200, "body": json_straddling(form)}
+    with pytest.raises(mod.WorkerError) as info:
+        make_api(fake, certs).request("GET", "/access/permissions")
+    assert "returned HTTP" in str(info.value)
+    assert_no_secret(rendered_error(info))
+
+
+def test_main_truncated_echo_hides_the_secret(fake, certs, capsys):
+    fake.default_error = {
+        "status": 401,
+        "reason": straddled(TOKEN_SECRET),
+        "body": straddled(SECRET_FORMS[1]),
+    }
+    code = run_main(module_args(fake, certs))
+    out, err = main_output(capsys)
+    assert code != 0
+    assert json.loads(out)["failed"] is True
+    assert_no_secret(out + err)
+
+
+# --- Credentials -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "secret",
+    ["", " ", "has space", "tab\there", "line\nbreak", "ümlaut", "null\x00byte"],
+)
+def test_malformed_secret_is_refused_before_any_connection(fake, certs, secret):
+    with pytest.raises(mod.WorkerError) as info:
+        mod.Api(fake.url, str(certs.ca), TOKEN_ID, secret)
+    rendered = rendered_error(info)
+    if secret.strip():
+        assert secret not in rendered
     assert TOKEN_SECRET not in rendered
-    assert quoted not in rendered
-    assert quoted_plus not in rendered
+    assert fake.log == []
+
+
+def test_any_printable_secret_is_accepted(fake, certs):
+    api = mod.Api(fake.url, str(certs.ca), TOKEN_ID, "short!non-uuid")
+    assert api.token_secret == "short!non-uuid"
+
+
+@pytest.mark.parametrize(
+    "token_id",
+    [
+        "",
+        "worker",
+        "worker@pve",
+        "worker@pve!orca!extra",
+        "worker@pve!or ca",
+        "work/er@pve!orca",
+        "worker@pve:realm!orca",
+        "worker\x00@pve!orca",
+        "worker@pv\te!orca",
+    ],
+)
+def test_malformed_token_id_is_refused_before_any_connection(fake, certs, token_id):
+    with pytest.raises(mod.WorkerError) as info:
+        mod.Api(fake.url, str(certs.ca), token_id, TOKEN_SECRET)
+    if token_id:
+        assert token_id not in str(info.value)
+    assert TOKEN_SECRET not in rendered_error(info)
+    assert fake.log == []
+
+
+@pytest.mark.parametrize("token_id", ["worker@pve!orca", "a.b-c_d@ldap-realm!token-1"])
+def test_supported_token_ids_are_accepted(fake, certs, token_id):
+    api = mod.Api(fake.url, str(certs.ca), token_id, TOKEN_SECRET)
+    assert api.token_id == token_id
 
 
 # --- Visibility -------------------------------------------------------------
@@ -647,6 +843,61 @@ def test_visibility_map_not_an_object_is_refused(fake, certs):
     fake.permissions = []
     with pytest.raises(mod.WorkerError):
         mod.require_full_visibility(make_api(fake, certs))
+
+
+# --- Permission regression --------------------------------------------------
+
+
+def worker_role(with_audit):
+    role = {privilege: 1 for privilege in CREATE_PRIVILEGES}
+    if with_audit:
+        role["VM.Audit"] = 1
+    return role
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+def test_worker_path_role_without_audit_blocks_every_action(fake, certs, action):
+    fake.add_guest()
+    fake.acl = {"/vms": {"VM.Audit": 1}, WORKER_PATH: worker_role(with_audit=False)}
+    with pytest.raises(mod.WorkerError) as info:
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert "VM.Audit" in str(info.value)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+def test_worker_path_role_with_audit_passes_the_visibility_guard(fake, certs, action):
+    fake.add_guest()
+    fake.acl = {"/vms": {"VM.Audit": 1}, WORKER_PATH: worker_role(with_audit=True)}
+    api = make_api(fake, certs)
+    mod.require_full_visibility(api)
+    assert call_action(action, api, make_settings(fake))["changed"] is (action != "provision")
+
+
+def test_create_needs_allocate_on_the_worker_path(fake, certs):
+    fake.acl = {"/vms": {"VM.Audit": 1}, WORKER_PATH: {"VM.Audit": 1}}
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
+    assert "VM.Allocate" in str(info.value)
+    assert VMID not in fake.guests["qemu"]
+    assert not [entry for entry in writes(fake) if entry.method == "DELETE"]
+
+
+def test_destroy_removes_the_worker_acl_until_grants_are_restored(fake, certs):
+    fake.add_guest()
+    api = make_api(fake, certs)
+    assert mod.destroy(api, make_settings(fake), NAME, 0, 0)["changed"] is True
+    assert WORKER_PATH not in fake.acl
+
+    before = len(fake.log)
+    with pytest.raises(mod.WorkerError) as info:
+        mod.provision(api, make_settings(fake), 0, 0)
+    assert "VM.Allocate" in str(info.value)
+    assert VMID not in fake.guests["qemu"]
+    assert not [entry for entry in fake.log[before:] if entry.method == "DELETE"]
+
+    fake.acl[WORKER_PATH] = worker_role(with_audit=True)
+    assert mod.provision(api, make_settings(fake), 0, 0)["changed"] is True
 
 
 # --- Guest listing and identity ---------------------------------------------
@@ -702,9 +953,6 @@ def test_guest_list_parses_vmid_tags_and_missing_name(fake, certs):
     assert guests[0].name == ""
     assert guests[0].tags == ("orca-worker", "other", "one")
     assert guests[0].maxmem is None
-
-
-ACTION_NAMES = ["provision", "start", "destroy"]
 
 
 @pytest.mark.parametrize("action", ACTION_NAMES)
@@ -823,6 +1071,13 @@ def test_unchanged_rerun_reports_no_change(fake, certs):
     result = mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)
     assert result["changed"] is False
     assert writes(fake) == []
+
+
+def test_create_stores_the_realized_volumes(fake, certs):
+    assert mod.provision(make_api(fake, certs), make_settings(fake), 0, 0)["changed"] is True
+    config = fake.configs["qemu"][VMID]
+    assert config["scsi0"].split(",")[0] == f"{STORAGE}:vm-{VMID}-disk-0"
+    assert config["ide2"] == f"{STORAGE}:vm-{VMID}-cloudinit,media=cdrom"
 
 
 def test_missing_image_is_refused(fake, certs):
@@ -960,6 +1215,74 @@ def test_smaller_disk_is_grown(fake):
     settings = make_settings(fake)
     config = good_config(scsi0=f"{STORAGE}:vm-{VMID}-disk-0,size=32G")
     assert mod.drift(settings, config, True) == ({}, True, [])
+
+
+@pytest.mark.parametrize(
+    "disk",
+    [
+        f"{STORAGE}:vm-{VMID}-disk-0,size=60G",
+        f"{STORAGE}:vm-{VMID}-disk-12,size=60G",
+        f"{STORAGE}:{VMID}/vm-{VMID}-disk-0.qcow2,size=60G",
+        f"{STORAGE}:{VMID}/vm-{VMID}-disk-3.raw,size=60G",
+    ],
+)
+def test_own_disk_volumes_are_accepted(fake, disk):
+    assert mod.drift(make_settings(fake), good_config(scsi0=disk), True) == ({}, False, [])
+
+
+@pytest.mark.parametrize(
+    "drive",
+    [
+        f"{STORAGE}:vm-{VMID}-cloudinit,media=cdrom",
+        f"{STORAGE}:{VMID}/vm-{VMID}-cloudinit.qcow2,media=cdrom",
+        f"{STORAGE}:{VMID}/vm-{VMID}-cloudinit.raw,media=cdrom",
+    ],
+)
+def test_own_cloudinit_drives_are_accepted(fake, drive):
+    assert mod.drift(make_settings(fake), good_config(ide2=drive), True) == ({}, False, [])
+
+
+BAD_VOLUMES = [
+    ("scsi0", f"{STORAGE}:vm-999-disk-0,size=60G"),
+    ("scsi0", f"{STORAGE}:vm-999-disk-0,size=32G"),
+    ("scsi0", f"{STORAGE}:121/vm-121-disk-0.qcow2,size=60G"),
+    ("scsi0", f"{STORAGE}:{VMID}/vm-121-disk-0.qcow2,size=60G"),
+    ("scsi0", f"{STORAGE}:121/vm-{VMID}-disk-0.qcow2,size=60G"),
+    ("scsi0", f"{STORAGE}:1/vm-{VMID}-disk-0.qcow2,size=32G"),
+    ("scsi0", f"{STORAGE}:{VMID}/vm-{VMID}-disk-0.img,size=60G"),
+    ("scsi0", f"{STORAGE}:{VMID}/disk-0.qcow2,size=60G"),
+    ("scsi0", f"{STORAGE}:0,import-from={IMAGE_VOLID}"),
+    ("scsi0", f"{STORAGE}:vm-{VMID}-disk-0"),
+    ("scsi0", f"{STORAGE}:{VMID}/vm-{VMID}-disk-0,size=60G"),
+    ("scsi0", f"other:vm-{VMID}-disk-0,size=60G"),
+    ("ide2", f"{STORAGE}:iso/worker.iso,media=cdrom"),
+    ("ide2", f"{STORAGE}:vm-{VMID}-cloudinit.qcow2,media=cdrom"),
+    ("ide2", f"{STORAGE}:vm-999-cloudinit,media=cdrom"),
+    ("ide2", f"{STORAGE}:{VMID}/vm-121-cloudinit.qcow2,media=cdrom"),
+    ("ide2", f"{STORAGE}:121/vm-{VMID}-cloudinit.raw,media=cdrom"),
+    ("ide2", f"{STORAGE}:{VMID}/vm-{VMID}-cloudinit.vmdk,media=cdrom"),
+    ("ide2", f"{STORAGE}:cloudinit"),
+    ("ide2", f"{STORAGE}:vm-{VMID}-cloudinit"),
+    ("ide2", f"{STORAGE}:vm-{VMID}-cloudinit,media=disk"),
+]
+
+
+@pytest.mark.parametrize("key,value", BAD_VOLUMES)
+def test_unsupported_or_foreign_volumes_are_unfixable(fake, key, value):
+    fixes, grow, errors = mod.drift(make_settings(fake), good_config(**{key: value}), True)
+    assert key in errors
+    assert fixes == {}
+    assert grow is False
+
+
+@pytest.mark.parametrize("action", ["provision", "start"])
+@pytest.mark.parametrize("key,value", BAD_VOLUMES)
+def test_unsupported_or_foreign_volumes_refuse_without_writing(fake, certs, action, key, value):
+    fake.add_guest(config=good_config(cpu="kvm64", **{key: value}))
+    with pytest.raises(mod.WorkerError) as info:
+        call_action(action, make_api(fake, certs), make_settings(fake))
+    assert key in str(info.value)
+    assert writes(fake) == []
 
 
 def test_grow_after_interrupted_resize(fake, certs):
@@ -1270,16 +1593,6 @@ def main_output(capsys):
     return captured.out, captured.err
 
 
-def assert_no_secret(text):
-    forms = {
-        TOKEN_SECRET,
-        urllib.parse.quote(TOKEN_SECRET, safe=""),
-        urllib.parse.quote_plus(TOKEN_SECRET),
-    }
-    for form in forms:
-        assert form not in text
-
-
 def test_main_success_reports_change_and_hides_the_secret(fake, certs, capsys):
     code = run_main(module_args(fake, certs))
     out, err = main_output(capsys)
@@ -1338,6 +1651,29 @@ def test_main_malformed_secret_hides_the_secret(fake, certs, capsys):
     assert payload["failed"] is True
     assert "bad\nsecret" not in out and "bad\nsecret" not in err
     assert fake.log == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"token_secret": ""},
+        {"token_secret": "has space"},
+        {"token_secret": "tab\there"},
+        {"token_id": "worker"},
+        {"token_id": "worker@pve!or ca"},
+        {"token_id": "work\x00er@pve!orca"},
+    ],
+)
+def test_main_rejects_bad_credentials_without_a_connection(fake, certs, capsys, overrides):
+    code = run_main(module_args(fake, certs, **overrides))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert fake.log == []
+    for value in overrides.values():
+        if value.strip():
+            assert value not in out and value not in err
 
 
 def test_main_bad_argument_hides_the_secret(fake, certs, capsys):
