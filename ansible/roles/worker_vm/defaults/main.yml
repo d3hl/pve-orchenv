@@ -1,0 +1,21 @@
+---
+# Operator values for the single worker VM. config/worker.env is gitignored.
+# The token secret is never read from this file: it comes from the environment.
+worker_vm_env_file: "{{ playbook_dir }}/../config/worker.env"
+worker_vm_api_url: "{{ lookup('ansible.builtin.ini', 'WORKER_PVE_API_URL type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_ca_file: "{{ lookup('ansible.builtin.ini', 'WORKER_PVE_CA_FILE type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_token_id: "{{ lookup('ansible.builtin.ini', 'WORKER_PVE_TOKEN_ID type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_node: "{{ lookup('ansible.builtin.ini', 'WORKER_NODE type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_vmid: "{{ lookup('ansible.builtin.ini', 'WORKER_VMID type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_name: "{{ lookup('ansible.builtin.ini', 'WORKER_NAME type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_storage: "{{ lookup('ansible.builtin.ini', 'WORKER_STORAGE type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_bridge: "{{ lookup('ansible.builtin.ini', 'WORKER_BRIDGE type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_image_volid: "{{ lookup('ansible.builtin.ini', 'WORKER_IMAGE_VOLID type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_image_size: "{{ lookup('ansible.builtin.ini', 'WORKER_IMAGE_SIZE type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_ci_user: "{{ lookup('ansible.builtin.ini', 'WORKER_CI_USER type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_ssh_key: "{{ lookup('ansible.builtin.ini', 'WORKER_SSH_KEY type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_ipv4_cidr: "{{ lookup('ansible.builtin.ini', 'WORKER_IPV4_CIDR type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_gateway: "{{ lookup('ansible.builtin.ini', 'WORKER_GATEWAY type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_nameserver: "{{ lookup('ansible.builtin.ini', 'WORKER_NAMESERVER type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_token_secret: "{{ lookup('ansible.builtin.env', 'WORKER_PVE_TOKEN_SECRET') }}"
+worker_vm_confirm: "{{ worker_confirm | default('') }}"
