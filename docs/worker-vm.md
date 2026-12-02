@@ -171,8 +171,8 @@ pveum acl modify /sdn/zones/localnetwork/vmbr0 --roles OrcaWorkerNet --propagate
 
 Do not grant the VM write privileges at `/vms`; keep them scoped to `/vms/<worker VMID>`.
 The image storage needs `Datastore.Audit` through `OrcaWorkerImage`, and the bridge needs
-`SDN.Use` through `OrcaWorkerNet`. The `/access` grant is read-only and only lets the
-token read its own ACL list.
+`SDN.Use` through `OrcaWorkerNet`. The `/access` grant is read-only, but `Sys.Audit` there lets the token read the whole ACL list,
+with every user's and token's entries, not only its own.
 
 The proof fails closed. It refuses a missing or malformed permission map, missing
 `VM.Audit` on `/vms`, `/access` without `Sys.Audit`, a `/vms/<id>` path without

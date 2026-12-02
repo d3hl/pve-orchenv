@@ -41,6 +41,7 @@ MIB = 1024 * 1024
 
 TOKEN_ID = "worker@pve!orca"
 TOKEN_SECRET = "3f2b8c1e-0d4a-4c5b-9e8f-1a2b3c4d5e6f"
+MIXED_SECRET = "3F2b8C1e-0D4a-4C5b-9E8f-1A2b3C4d5E6f"
 
 NAME = "orca-worker-vm"
 VMID = 120
@@ -167,7 +168,7 @@ def html_encoded(text):
 ECHO_CASES = (
     ("raw", TOKEN_SECRET, "value"),
     ("upper", TOKEN_SECRET.upper(), "value"),
-    ("mixed", TOKEN_SECRET.swapcase(), "value"),
+    ("mixed", MIXED_SECRET, "value"),
     ("no_dashes", TOKEN_SECRET.replace("-", ""), "value"),
     ("extra_dashes", TOKEN_SECRET.replace("-", "--"), "value"),
     ("spaced", TOKEN_SECRET.replace("-", " - "), "value"),
@@ -183,6 +184,8 @@ ECHO_CASES = (
     ("json_list", TOKEN_SECRET, "list"),
     ("json_key", TOKEN_SECRET, "key"),
     ("json_nested", TOKEN_SECRET, "nested"),
+    ("mixed_nested", MIXED_SECRET, "nested"),
+    ("mixed_json_every", json_escaped(MIXED_SECRET), "value"),
 )
 
 ECHO_KINDS = ("http_401", "http_500", "invalid_json", "missing_data", "http_200_data")
@@ -252,6 +255,16 @@ def load_module():
 
 
 mod = load_module()
+
+
+def test_mixed_secret_fixture_is_genuinely_mixed():
+    assert MIXED_SECRET.casefold() == TOKEN_SECRET
+    assert MIXED_SECRET != TOKEN_SECRET
+    assert MIXED_SECRET != TOKEN_SECRET.upper()
+    assert MIXED_SECRET != TOKEN_SECRET.lower()
+    assert any(character.isupper() for character in MIXED_SECRET)
+    assert any(character.islower() for character in MIXED_SECRET)
+    assert mod.SECRET_RE.fullmatch(MIXED_SECRET)
 
 
 # --- Fixtures ---------------------------------------------------------------
@@ -1060,6 +1073,7 @@ def action_write(action, fake):
 TAINT_FORMS = (
     TOKEN_SECRET,
     TOKEN_SECRET.upper(),
+    MIXED_SECRET,
     TOKEN_SECRET.replace("-", ""),
     html_encoded(TOKEN_SECRET),
     json_escaped(TOKEN_SECRET),
@@ -1156,6 +1170,7 @@ def test_tainted_nested_success_data_is_withheld(fake, certs, value):
     [
         TOKEN_SECRET,
         TOKEN_SECRET.upper(),
+        MIXED_SECRET,
         TOKEN_SECRET.replace("-", ""),
         TOKEN_SECRET.replace("-", "&#45;"),
         html_encoded(TOKEN_SECRET),
@@ -1306,8 +1321,9 @@ def test_invalid_header_value_hides_the_secret(fake, certs, monkeypatch):
         TOKEN_SECRET.replace("-", "&#45;"),
         percent_encoded(json_escaped(TOKEN_SECRET)),
         TOKEN_SECRET.replace("-", ""),
+        MIXED_SECRET,
     ],
-    ids=["upper", "percent", "json", "html_dashes", "percent_json", "no_dashes"],
+    ids=["upper", "percent", "json", "html_dashes", "percent_json", "no_dashes", "mixed"],
 )
 def test_transport_error_echo_is_withheld(fake, certs, monkeypatch, echo):
     def refuse(*args, **kwargs):
@@ -2725,3 +2741,10 @@ def test_worker_docs_explain_the_visibility_proof():
     )
     assert re.search(r"/access[^\n]*survive[^\n]*destroy", text, re.IGNORECASE)
     assert re.search(r"Sys\.Audit[^\n]*/access", text, re.IGNORECASE)
+
+
+def test_docs_say_sys_audit_reads_the_whole_acl_list():
+    text = " ".join(WORKER_DOCS.read_text().split())
+    assert "lets the token read the whole ACL list" in text
+    assert "only lets the token read its own ACL list" not in text
+
