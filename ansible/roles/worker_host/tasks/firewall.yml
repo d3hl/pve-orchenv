@@ -1,0 +1,35 @@
+---
+- name: Disable IPv6
+  ansible.builtin.template:
+    src: sysctl-worker-host.conf.j2
+    dest: /etc/sysctl.d/90-worker-host.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Apply sysctl
+
+- name: Install the worker host nftables ruleset
+  ansible.builtin.template:
+    src: nftables.conf.j2
+    dest: /etc/sysconfig/nftables.conf
+    owner: root
+    group: root
+    mode: "0600"
+    validate: /usr/sbin/nft -c -f %s
+  notify: Reload nftables
+
+- name: Stop and mask firewalld
+  ansible.builtin.systemd_service:
+    name: firewalld
+    state: stopped
+    enabled: false
+    masked: true
+
+- name: Enable nftables
+  ansible.builtin.systemd_service:
+    name: nftables
+    enabled: true
+    state: started
+
+- name: Flush handlers before the service starts
+  ansible.builtin.meta: flush_handlers

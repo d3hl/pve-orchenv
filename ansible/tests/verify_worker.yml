@@ -1,0 +1,366 @@
+---
+# Operator live check for the worker host. Add the host from config/worker.env, then run
+# every probe as the service identity. Nothing here changes the worker.
+# Run from the repository root: ansible-playbook ansible/tests/verify_worker.yml
+- name: Resolve the worker host
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    verify_worker_env_file: "{{ playbook_dir }}/../../config/worker.env"
+  tasks:
+    - name: Read the worker address and gateway
+      ansible.builtin.set_fact:
+        verify_worker_address: >-
+          {{ lookup('ansible.builtin.ini', 'WORKER_IPV4_CIDR type=properties file=' ~ verify_worker_env_file)
+          | split('/') | first }}
+        verify_worker_gateway: >-
+          {{ lookup('ansible.builtin.ini', 'WORKER_GATEWAY type=properties file=' ~ verify_worker_env_file) }}
+
+    - name: Add the worker host for verification
+      ansible.builtin.add_host:
+        name: orca-worker-host
+        groups: [worker_host]
+        ansible_host: "{{ verify_worker_address }}"
+        ansible_user: admin
+        verify_worker_gateway: "{{ verify_worker_gateway }}"
+
+- name: Verify the worker host
+  hosts: worker_host
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Read the worker service identity
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl show --property MainPID --value orca-worker
+        id -u worker
+        id -g worker
+      register: verify_identity
+      changed_when: false
+
+    - name: Check the service has no capabilities or new privileges
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/cat
+          - "/proc/{{ verify_identity.stdout_lines[0] | trim }}/status"
+      register: verify_status
+      changed_when: false
+      failed_when: >-
+        verify_status.stdout is not search('(?m)^CapEff:\s+0000000000000000$')
+        or verify_status.stdout is not search('(?m)^CapPrm:\s+0000000000000000$')
+        or verify_status.stdout is not search('(?m)^CapBnd:\s+0000000000000000$')
+        or verify_status.stdout is not search('(?m)^NoNewPrivs:\s+1$')
+        or verify_status.stdout is not search('(?m)^Seccomp:\s+2$')
+        or verify_status.stdout is not search('(?m)^Uid:\s+' ~ (verify_identity.stdout_lines[1] | trim) ~ '\s')
+
+    - name: Check the worker cannot write system paths
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/test
+          - -w
+          - "{{ item }}"
+      loop:
+        - /etc
+        - /usr/local
+        - /opt/orca-worker
+        - /usr
+      register: verify_system_write
+      changed_when: false
+      failed_when: verify_system_write.rc == 0
+
+    - name: Check the worker cannot write the context directory
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/test
+          - -w
+          - "{{ item }}"
+      loop:
+        - /srv/orca-context
+        - /srv
+      register: verify_context_write
+      changed_when: false
+      failed_when: verify_context_write.rc == 0
+
+    - name: Check the worker can write its state directory
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/touch
+          - /var/lib/orca-worker/.verify-worker-write
+      register: verify_state_write
+      changed_when: false
+      failed_when: verify_state_write.rc != 0
+
+    - name: Remove the state write probe
+      ansible.builtin.file:
+        path: /var/lib/orca-worker/.verify-worker-write
+        state: absent
+
+    - name: Choose a unique private temporary file probe
+      ansible.builtin.set_fact:
+        verify_worker_temp_probe: "/tmp/.verify-worker-private-{{ 100000000 | random }}"
+
+    - name: Create the private temporary file probe inside the service
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/touch
+          - "{{ verify_worker_temp_probe }}"
+      changed_when: false
+
+    - name: Find the private temporary file probe on the host
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/find
+          - /tmp
+          - -path
+          - "/tmp/systemd-private-*-orca-worker.service-*/tmp/{{ verify_worker_temp_probe | basename }}"
+          - -print
+      register: verify_probe_before
+      changed_when: false
+
+    - name: Stat the plain host temporary path
+      ansible.builtin.stat:
+        path: "{{ verify_worker_temp_probe }}"
+      register: verify_probe_plain
+
+    - name: Check the worker temporary files are private
+      ansible.builtin.assert:
+        that:
+          - verify_probe_before.stdout_lines | length == 1
+          - not verify_probe_plain.stat.exists
+        fail_msg: the worker temporary file must exist only in the private namespace
+        quiet: true
+
+    - name: Restart the worker service to clear private temporary files
+      ansible.builtin.systemd_service:
+        name: orca-worker
+        state: restarted
+
+    - name: Read the worker service identity after the restart
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl show --property MainPID --value orca-worker
+        id -u worker
+        id -g worker
+      register: verify_identity
+      changed_when: false
+
+    - name: Find the probe after the restart
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/find
+          - /tmp
+          - -path
+          - "/tmp/systemd-private-*-orca-worker.service-*/tmp/{{ verify_worker_temp_probe | basename }}"
+          - -print
+      register: verify_probe_after
+      changed_when: false
+
+    - name: Check the probe is absent inside the new service namespace
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/test
+          - "!"
+          - -e
+          - "{{ verify_worker_temp_probe }}"
+      register: verify_probe_namespace_after
+      changed_when: false
+
+    - name: Check private temporary files are removed with the service
+      ansible.builtin.assert:
+        that:
+          - verify_probe_after.stdout_lines | length == 0
+          - verify_probe_namespace_after.rc == 0
+        fail_msg: the service restart must remove its private temporary files
+        quiet: true
+
+    - name: Check the worker cannot reach the LAN
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/timeout
+          - "15"
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import socket
+            import sys
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(5)
+            try:
+                sock.connect((sys.argv[1], int(sys.argv[2])))
+            except socket.timeout:
+                sys.exit(10)
+            except ConnectionRefusedError:
+                sys.exit(11)
+            sys.exit(0)
+          - "{{ item[0] }}"
+          - "{{ item[1] }}"
+      loop: >-
+        {{ [verify_worker_gateway, '10.0.0.1', '172.16.0.1', '192.168.0.1', '100.64.0.1', '169.254.169.254']
+        | product([80, 443]) | list }}
+      register: verify_lan
+      changed_when: false
+      failed_when: verify_lan.rc not in [10, 11]
+
+    - name: Check the worker can reach public HTTPS
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/curl
+          - --silent
+          - --show-error
+          - --output
+          - /dev/null
+          - --max-time
+          - "10"
+          - https://example.com/
+      register: verify_https
+      changed_when: false
+      failed_when: verify_https.rc != 0
+
+    - name: Check the worker has no sudo or Docker
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if sudo -l -U worker 2>&1 | grep -q 'may run'; then exit 1; fi
+        test "$(id -nG worker)" = "worker"
+        test ! -e /run/docker.sock
+      changed_when: false
+
+    - name: Check the service resource limits
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - show
+          - orca-worker
+          - --property=MemoryHigh
+          - --property=MemoryMax
+          - --property=TasksMax
+          - --property=CPUQuotaPerSecUSec
+      register: verify_limits
+      changed_when: false
+      failed_when: >-
+        'MemoryHigh=5368709120' not in verify_limits.stdout
+        or 'MemoryMax=6442450944' not in verify_limits.stdout
+        or 'TasksMax=1024' not in verify_limits.stdout
+        or 'CPUQuotaPerSecUSec=3.500000s' not in verify_limits.stdout
+
+    - name: Check the service listens on loopback only
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/ss
+          - -H
+          - -ltnp
+      register: verify_listeners
+      changed_when: false
+      failed_when: >-
+        (verify_listeners.stdout_lines | map('trim') | select('search', 'pid=' ~ (verify_identity.stdout_lines[0] | trim)) | list | length) != 1
+        or (verify_listeners.stdout_lines | map('trim') | select('search', 'pid=' ~ (verify_identity.stdout_lines[0] | trim)) | first)
+           is not search('127[.]0[.]0[.]1:6792')
+
+    - name: Check IPv6 is disabled
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sysctl
+          - -n
+          - net.ipv6.conf.all.disable_ipv6
+          - net.ipv6.conf.default.disable_ipv6
+      register: verify_ipv6
+      changed_when: false
+      failed_when: verify_ipv6.stdout_lines | map('trim') | list != ['1', '1']
+
+    - name: Check SELinux is enforcing
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/getenforce
+      register: verify_selinux
+      changed_when: false
+      failed_when: verify_selinux.stdout | trim != 'Enforcing'
+
+    - name: Check runtime files are not group- or other-writable
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/find
+          - /opt/orca-worker
+          - -xdev
+          - "!"
+          - -type
+          - l
+          - -perm
+          - /022
+          - -print
+      register: verify_runtime_modes
+      changed_when: false
+      failed_when: verify_runtime_modes.stdout != ""
+
+    - name: Reboot the worker host
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+
+    - name: Check the firewall and service after reboot
+      ansible.builtin.shell: |
+        set -euo pipefail
+        nft list table inet worker_host >/dev/null
+        test "$(systemctl is-active firewalld)" != "active"
+        test "$(systemctl is-active orca-worker)" = "active"
+        test "$(ss -H -ltnp | grep -c ':6792 ')" -eq 1
+        ss -H -ltnp | grep ':6792 ' | grep -q '127.0.0.1:6792'
+        test "$(sysctl -n net.ipv6.conf.all.disable_ipv6)" = "1"
+        test "$(sysctl -n net.ipv6.conf.default.disable_ipv6)" = "1"
+        test "$(/usr/bin/getenforce)" = "Enforcing"
+      changed_when: false

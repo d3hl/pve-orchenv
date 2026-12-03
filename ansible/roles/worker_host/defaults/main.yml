@@ -1,0 +1,31 @@
+---
+# Operator values for the sandboxed Orca worker host. config/worker.env is gitignored.
+# Every value comes from that file; a missing key stops the run before any change.
+worker_host_env_file: "{{ playbook_dir }}/../config/worker.env"
+worker_host_coordinator_ipv4: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_COORDINATOR_IPV4 type=properties file=' ~ worker_host_env_file) }}
+worker_host_dns_ipv4: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_NAMESERVER type=properties file=' ~ worker_host_env_file) }}
+worker_host_ntp_ipv4: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_NTP_IPV4 type=properties file=' ~ worker_host_env_file) }}
+worker_host_site_prefixes: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_SITE_PREFIXES type=properties file=' ~ worker_host_env_file)
+  | split(',') | map('trim') | reject('equalto', '') | list }}
+worker_host_admin_key: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_SSH_KEY type=properties file=' ~ worker_host_env_file) }}
+worker_host_courier_key: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_COURIER_KEY type=properties file=' ~ worker_host_env_file) }}
+worker_host_node_version: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_NODE_VERSION type=properties file=' ~ worker_host_env_file) }}
+worker_host_node_url: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_NODE_URL type=properties file=' ~ worker_host_env_file) }}
+worker_host_node_sha256: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_NODE_SHA256 type=properties file=' ~ worker_host_env_file) }}
+worker_host_opencode_url: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_OPENCODE_URL type=properties file=' ~ worker_host_env_file) }}
+worker_host_opencode_sha256: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_OPENCODE_SHA256 type=properties file=' ~ worker_host_env_file) }}
+worker_host_orca_url: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_ORCA_URL type=properties file=' ~ worker_host_env_file) }}
+worker_host_orca_sha256: >-
+  {{ lookup('ansible.builtin.ini', 'WORKER_ORCA_SHA256 type=properties file=' ~ worker_host_env_file) }}

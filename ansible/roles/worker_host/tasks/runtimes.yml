@@ -1,0 +1,158 @@
+---
+- name: Create the runtime root
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /opt/orca-worker
+    - /opt/orca-worker/bin
+    - /opt/orca-worker/downloads
+
+- name: Download Node.js
+  ansible.builtin.get_url:
+    url: "{{ worker_host_node_url }}"
+    checksum: "sha256:{{ worker_host_node_sha256 }}"
+    dest: "/opt/orca-worker/downloads/{{ worker_host_node_url | basename }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Download OpenCode
+  ansible.builtin.get_url:
+    url: "{{ worker_host_opencode_url }}"
+    checksum: "sha256:{{ worker_host_opencode_sha256 }}"
+    dest: "/opt/orca-worker/downloads/{{ worker_host_opencode_url | basename }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Download Orca
+  ansible.builtin.get_url:
+    url: "{{ worker_host_orca_url }}"
+    checksum: "sha256:{{ worker_host_orca_sha256 }}"
+    dest: "/opt/orca-worker/downloads/{{ worker_host_orca_url | basename }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the Node.js runtime directory
+  ansible.builtin.file:
+    path: /opt/orca-worker/node-v{{ worker_host_node_version }}
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Unpack Node.js
+  ansible.builtin.unarchive:
+    src: "/opt/orca-worker/downloads/{{ worker_host_node_url | basename }}"
+    dest: /opt/orca-worker/node-v{{ worker_host_node_version }}
+    remote_src: true
+    extra_opts:
+      - --strip-components=1
+    owner: root
+    group: root
+
+- name: Restrict the Node.js runtime tree to the owner
+  ansible.builtin.file:
+    path: /opt/orca-worker/node-v{{ worker_host_node_version }}
+    state: directory
+    recurse: true
+    owner: root
+    group: root
+    mode: "go-w"
+
+- name: Create the OpenCode runtime directory
+  ansible.builtin.file:
+    path: /opt/orca-worker/opencode-{{ worker_host_opencode_version }}
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Unpack OpenCode
+  ansible.builtin.unarchive:
+    src: "/opt/orca-worker/downloads/{{ worker_host_opencode_url | basename }}"
+    dest: /opt/orca-worker/opencode-{{ worker_host_opencode_version }}
+    remote_src: true
+    owner: root
+    group: root
+
+- name: Restrict the OpenCode runtime tree to the owner
+  ansible.builtin.file:
+    path: /opt/orca-worker/opencode-{{ worker_host_opencode_version }}
+    state: directory
+    recurse: true
+    owner: root
+    group: root
+    mode: "go-w"
+
+- name: Create the Orca runtime directory
+  ansible.builtin.file:
+    path: /opt/orca-worker/orca-{{ worker_host_orca_version }}
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Unpack Orca
+  ansible.builtin.unarchive:
+    src: "/opt/orca-worker/downloads/{{ worker_host_orca_url | basename }}"
+    dest: /opt/orca-worker/orca-{{ worker_host_orca_version }}
+    remote_src: true
+    extra_opts:
+      - --strip-components=1
+    owner: root
+    group: root
+
+- name: Restrict the Orca runtime tree to the owner
+  ansible.builtin.file:
+    path: /opt/orca-worker/orca-{{ worker_host_orca_version }}
+    state: directory
+    recurse: true
+    owner: root
+    group: root
+    mode: "go-w"
+
+- name: Link Node.js into the runtime bin directory
+  ansible.builtin.file:
+    src: /opt/orca-worker/node-v{{ worker_host_node_version }}/bin/node
+    dest: /opt/orca-worker/bin/node
+    state: link
+    force: true
+    follow: false
+    owner: root
+    group: root
+
+- name: Link npm into the runtime bin directory
+  ansible.builtin.file:
+    src: /opt/orca-worker/node-v{{ worker_host_node_version }}/bin/npm
+    dest: /opt/orca-worker/bin/npm
+    state: link
+    force: true
+    follow: false
+    owner: root
+    group: root
+
+- name: Link npx into the runtime bin directory
+  ansible.builtin.file:
+    src: /opt/orca-worker/node-v{{ worker_host_node_version }}/bin/npx
+    dest: /opt/orca-worker/bin/npx
+    state: link
+    force: true
+    follow: false
+    owner: root
+    group: root
+
+- name: Link OpenCode into the runtime bin directory
+  ansible.builtin.file:
+    src: /opt/orca-worker/opencode-{{ worker_host_opencode_version }}/opencode
+    dest: /opt/orca-worker/bin/opencode
+    state: link
+    force: true
+    follow: false
+    owner: root
+    group: root

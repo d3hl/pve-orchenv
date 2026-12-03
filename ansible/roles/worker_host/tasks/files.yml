@@ -1,0 +1,84 @@
+---
+- name: Create the worker state directory
+  ansible.builtin.file:
+    path: /var/lib/orca-worker
+    state: directory
+    owner: worker
+    group: worker
+    mode: "0750"
+
+- name: Create the worker repository and worktree directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: worker
+    group: worker
+    mode: "0750"
+  loop:
+    - /var/lib/orca-worker/repos
+    - /var/lib/orca-worker/worktrees
+
+- name: Create the private worker directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: worker
+    group: worker
+    mode: "0700"
+  loop:
+    - /var/lib/orca-worker/orca-serve
+    - /var/lib/orca-worker/config
+    - /var/lib/orca-worker/config/git
+    - /var/lib/orca-worker/data
+    - /var/lib/orca-worker/cache
+    - /var/lib/orca-worker/state
+
+- name: Create the context parent directory
+  ansible.builtin.file:
+    path: /srv
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the courier context directory
+  ansible.builtin.file:
+    path: /srv/orca-context
+    state: directory
+    owner: courier
+    group: worker
+    mode: "0750"
+
+- name: Create the journald drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Cap the journal
+  ansible.builtin.template:
+    src: journald-worker-host.conf.j2
+    dest: /etc/systemd/journald.conf.d/10-worker-host.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart journald
+
+- name: Configure the named NTP server
+  ansible.builtin.template:
+    src: chrony.conf.j2
+    dest: /etc/chrony.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart chronyd
+
+- name: Install the courier git configuration
+  ansible.builtin.template:
+    src: courier-gitconfig.j2
+    dest: /home/courier/.gitconfig
+    owner: root
+    group: root
+    mode: "0644"

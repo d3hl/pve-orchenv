@@ -1,0 +1,49 @@
+---
+# cloud-init creates admin and adds it to wheel. This role never creates or edits admin.
+- name: Read the admin account
+  ansible.builtin.getent:
+    database: passwd
+    key: admin
+
+- name: Read the wheel group
+  ansible.builtin.getent:
+    database: group
+    key: wheel
+
+- name: Assert admin exists and is a wheel member
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.getent_passwd is defined
+      - "'admin' in ansible_facts.getent_passwd"
+      - ansible_facts.getent_group is defined
+      - "'wheel' in ansible_facts.getent_group"
+      - "'admin' in (ansible_facts.getent_group['wheel'][2] | default('')).split(',')"
+    fail_msg: cloud-init must have created admin as a wheel member
+    quiet: true
+
+- name: Create the worker group
+  ansible.builtin.group:
+    name: worker
+    system: true
+
+- name: Create the worker account
+  ansible.builtin.user:
+    name: worker
+    group: worker
+    groups: ""
+    append: false
+    system: true
+    shell: /sbin/nologin
+    home: /var/lib/orca-worker
+    create_home: false
+    password_lock: true
+
+- name: Create the courier account
+  ansible.builtin.user:
+    name: courier
+    groups: worker
+    append: false
+    shell: /bin/bash
+    home: /home/courier
+    create_home: true
+    password_lock: true

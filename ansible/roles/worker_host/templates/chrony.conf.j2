@@ -1,0 +1,5 @@
+# Managed by Ansible (worker_host role). One named server, no pool.
+server {{ worker_host_ntp_ipv4 }} iburst
+driftfile /var/lib/chrony/drift
+makestep 1.0 3
+rtcsync

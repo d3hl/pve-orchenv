@@ -1,0 +1,25 @@
+---
+# AlmaLinux 10's distribution python3 is 3.12 with venv.
+- name: Install the worker host packages
+  ansible.builtin.dnf:
+    name:
+      - python3
+      - git-core
+      - nftables
+      - chrony
+      - tar
+      - xz
+      - curl
+      - util-linux
+    state: present
+
+- name: Remove container runtimes and unattended upgrades
+  ansible.builtin.dnf:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - moby-engine
+      - podman-docker
+      - dnf-automatic
+    state: absent
