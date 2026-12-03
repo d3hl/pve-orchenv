@@ -1,0 +1,37 @@
+---
+- name: Create the authorized keys directory
+  ansible.builtin.file:
+    path: /etc/ssh/authorized_keys
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the admin authorized key
+  ansible.builtin.template:
+    src: authorized-keys-admin.j2
+    dest: /etc/ssh/authorized_keys/admin
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the courier authorized key with a loopback-only forward
+  ansible.builtin.template:
+    src: authorized-keys-courier.j2
+    dest: /etc/ssh/authorized_keys/courier
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the worker host sshd drop-in
+  ansible.builtin.template:
+    src: sshd-worker-host.conf.j2
+    dest: /etc/ssh/sshd_config.d/10-worker-host.conf
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Reload sshd
+
+- name: Validate the sshd configuration
+  ansible.builtin.command: /usr/sbin/sshd -t
+  changed_when: false

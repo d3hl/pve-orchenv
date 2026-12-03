@@ -2590,13 +2590,14 @@ def load_yaml(path):
 
 def test_worker_playbook_shape():
     playbook = load_yaml(WORKER_PLAYBOOK)
-    assert isinstance(playbook, list) and len(playbook) == 1
+    assert isinstance(playbook, list) and len(playbook) == 2
     play = playbook[0]
     assert play["name"]
     assert play["hosts"] == "localhost"
     assert play["connection"] == "local"
     assert play["gather_facts"] is False
-    assert play["roles"] == [{"role": "worker_vm"}]
+    assert [role["role"] for role in play["roles"]] == ["worker_vm"]
+    assert play["roles"][0]["when"] == "worker_action != 'configure'"
     pre_tasks = play["pre_tasks"]
     assert len(pre_tasks) == 1
     assert pre_tasks[0]["name"]
@@ -2606,7 +2607,9 @@ def test_worker_playbook_shape():
     assert "worker_action is defined" in conditions
     match = re.search(r"\[([^\]]*)\]", conditions[1])
     allowed = ast.literal_eval(f"[{match.group(1)}]")
-    assert set(allowed) == {"provision", "start", "destroy"}
+    assert set(allowed) == {"provision", "start", "destroy", "configure"}
+    assert playbook[1]["name"] == "Configure the worker host"
+    assert playbook[1]["hosts"] == "worker_host"
 
 
 def test_role_defaults_read_the_gitignored_env_file():

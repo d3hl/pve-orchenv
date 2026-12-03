@@ -1,0 +1,1078 @@
+"""The worker_host role's real templates and task files exercised offline.
+
+Nothing here runs ansible-playbook or reaches a host. Templates are rendered with
+ansible-core's own Templar (the same approach as test_worker_guard.py), task files are
+loaded as YAML, and every fixed setting is checked against the rendered text.
+"""
+from __future__ import annotations
+
+import ipaddress
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+from ansible.errors import AnsibleError
+from ansible.parsing.dataloader import DataLoader
+from ansible.plugins.loader import init_plugin_loader
+from ansible.template import Templar, trust_as_template
+
+REPO = Path(__file__).resolve().parents[3]
+ANSIBLE = REPO / "ansible"
+ROLE = ANSIBLE / "roles" / "worker_host"
+TEMPLATES = ROLE / "templates"
+TASKS = ROLE / "tasks"
+VARS_FILE = ROLE / "vars" / "main.yml"
+DEFAULTS_FILE = ROLE / "defaults" / "main.yml"
+HANDLERS_FILE = ROLE / "handlers" / "main.yml"
+WORKER_PLAYBOOK = ANSIBLE / "worker.yml"
+VERIFY_WORKER = ANSIBLE / "tests" / "verify_worker.yml"
+DOCS = REPO / "docs" / "worker-vm.md"
+
+# ansible-core only registers lookups after plugin loading; the ini lookup needs it.
+init_plugin_loader([])
+
+META_KEYS = {
+    "name", "when", "vars", "block", "rescue", "always", "register", "tags", "become",
+    "become_user", "delegate_to", "run_once", "no_log", "changed_when", "failed_when",
+    "ignore_errors", "loop", "with_items", "until", "retries", "delay", "environment",
+    "notify", "listen", "args", "loop_control", "check_mode", "diff", "connection",
+}
+
+class _Missing:
+    """Sentinel that removes a fictional default, so it is truly undefined."""
+
+
+MISSING = _Missing()
+
+FICTIONAL = {
+    "worker_host_coordinator_ipv4": "192.0.2.10",
+    "worker_host_dns_ipv4": "192.0.2.53",
+    "worker_host_ntp_ipv4": "192.0.2.123",
+    "worker_host_site_prefixes": ["203.0.113.0/24", "198.51.100.0/25"],
+    "worker_host_admin_key": (
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFictionalAdminKey admin@example.test"
+    ),
+    "worker_host_courier_key": (
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFictionalCourierKey courier@example.test"
+    ),
+    "worker_host_node_version": "24.1.0",
+    "worker_host_node_url": "https://artifacts.example.test/node-v24.1.0-linux-x64.tar.xz",
+    "worker_host_opencode_url": "https://artifacts.example.test/opencode-2.1.4-linux-x64.tar.gz",
+    "worker_host_orca_url": "https://artifacts.example.test/orca-1.4.281-linux-x64.tar.gz",
+    "worker_host_node_sha256": "1" * 64,
+    "worker_host_opencode_sha256": "2" * 64,
+    "worker_host_orca_sha256": "3" * 64,
+}
+
+FIXED_RANGES = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "0.0.0.0/8",
+    "192.0.0.0/24",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+]
+
+SSHD_MAIN = [
+    "PermitRootLogin no",
+    "PasswordAuthentication no",
+    "KbdInteractiveAuthentication no",
+    "PubkeyAuthentication yes",
+    "AuthorizedKeysFile /etc/ssh/authorized_keys/%u",
+    "AllowUsers admin courier",
+    "AllowAgentForwarding no",
+    "AllowTcpForwarding no",
+    "X11Forwarding no",
+    "PermitTunnel no",
+    "GatewayPorts no",
+]
+
+SSHD_COURIER = [
+    "AllowTcpForwarding local",
+    "PermitOpen 127.0.0.1:6792",
+    "AllowAgentForwarding no",
+    "X11Forwarding no",
+    "PermitTTY no",
+]
+
+HARDENING = [
+    "NoNewPrivileges=yes",
+    "CapabilityBoundingSet=",
+    "AmbientCapabilities=",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "ReadWritePaths=/var/lib/orca-worker",
+    "PrivateTmp=yes",
+    "PrivateDevices=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectControlGroups=yes",
+    "ProtectClock=yes",
+    "ProtectHostname=yes",
+    "RestrictSUIDSGID=yes",
+    "RestrictRealtime=yes",
+    "RestrictNamespaces=yes",
+    "LockPersonality=yes",
+    "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+    "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service",
+    "UMask=0027",
+    "MemoryHigh=5G",
+    "MemoryMax=6G",
+    "TasksMax=1024",
+    "CPUQuota=350%",
+]
+
+
+# --- helpers ----------------------------------------------------------------
+
+
+def load_yaml(path):
+    return yaml.safe_load(Path(path).read_text())
+
+
+def module_of(task):
+    modules = set(task) - META_KEYS
+    if len(modules) != 1:
+        pytest.fail(f"task {task.get('name')!r} must use exactly one module, got {sorted(modules)}")
+    module = modules.pop()
+    return module, task[module]
+
+
+def tasks_of(path):
+    """Flatten blocks; yield (module, arguments, task) for every task."""
+    for task in load_yaml(path) or []:
+        if "block" in task:
+            yield "block", task["block"], task
+            yield from _flatten(task["block"])
+        else:
+            module, arguments = module_of(task)
+            yield module, arguments, task
+
+
+def _flatten(tasks):
+    for task in tasks:
+        if "block" in task:
+            yield "block", task["block"], task
+            yield from _flatten(task["block"])
+        else:
+            module, arguments = module_of(task)
+            yield module, arguments, task
+
+
+def role_tasks():
+    for path in sorted(TASKS.glob("*.yml")):
+        for module, arguments, task in tasks_of(path):
+            yield path, module, arguments, task
+
+
+def templar(variables):
+    values = dict(load_yaml(VARS_FILE) or {})
+    values.update(FICTIONAL)
+    values.update(variables or {})
+    values = {key: value for key, value in values.items() if value is not MISSING}
+    return Templar(loader=DataLoader(), variables=values)
+
+
+def render_text(text, variables=None):
+    return templar(variables).template(trust_as_template(text))
+
+
+def render(template_name, variables=None):
+    return render_text((TEMPLATES / template_name).read_text(), variables)
+
+
+def render_value(value, variables=None):
+    if isinstance(value, str):
+        return render_text(value, variables)
+    if isinstance(value, list):
+        return [render_value(item, variables) for item in value]
+    if isinstance(value, dict):
+        return {key: render_value(item, variables) for key, item in value.items()}
+    return value
+
+
+def holds(conditions, variables):
+    conditions = conditions if isinstance(conditions, list) else [conditions]
+    for condition in conditions:
+        if isinstance(condition, bool):
+            if not condition:
+                return False
+            continue
+        try:
+            if not templar(variables).evaluate_conditional(trust_as_template(condition)):
+                return False
+        except AnsibleError:
+            return False
+    return True
+
+
+def asserts_of(path):
+    return [
+        task["ansible.builtin.assert"]
+        for task in load_yaml(path) or []
+        if "ansible.builtin.assert" in task
+    ]
+
+
+def validate_allows(variables):
+    return all(holds(assertion["that"], variables) for assertion in asserts_of(ROLE / "tasks" / "validate.yml"))
+
+
+def nft_chains(text):
+    chains, policies, current = {}, {}, None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^chain (\w+) \{", line)
+        if match:
+            current = match.group(1)
+            chains[current] = []
+            continue
+        if current is not None:
+            if line == "}":
+                current = None
+                continue
+            if line.startswith("type "):
+                policy = re.search(r"policy (\w+)", line)
+                if policy:
+                    policies[current] = policy.group(1)
+                continue
+            chains[current].append(line)
+    return chains, policies
+
+
+def blocked_elements(text):
+    block = re.search(r"set blocked_ipv4 \{(.*?)\n\s*\}", text, re.S)
+    elements = re.search(r"elements = \{(.*?)\}", block.group(1), re.S)
+    return [item.strip() for item in elements.group(1).split(",") if item.strip()]
+
+
+def unit_sections(text):
+    sections, current = {}, None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            sections[current] = []
+        elif current and "=" in line:
+            key, value = line.split("=", 1)
+            sections[current].append((key, value))
+    return sections
+
+
+def unit_values(sections, section, key):
+    return [value for name, value in sections.get(section, []) if name == key]
+
+
+def task_named(name):
+    for path, module, arguments, task in role_tasks():
+        if task.get("name") == name:
+            return path, module, arguments, task
+    pytest.fail(f"no task named {name!r}")
+
+
+def tasks_with_module(module_name):
+    return [(path, arguments, task) for path, module, arguments, task in role_tasks() if module == module_name]
+
+
+def docs_section():
+    text = DOCS.read_text()
+    marker = "## Worker host configuration"
+    assert marker in text
+    return text[text.index(marker):]
+
+
+# --- defaults and input validation -----------------------------------------
+
+
+def test_defaults_read_operator_values_from_worker_env():
+    defaults = load_yaml(DEFAULTS_FILE)
+    assert defaults["worker_host_env_file"] == "{{ playbook_dir }}/../config/worker.env"
+    mapping = {
+        "worker_host_coordinator_ipv4": "WORKER_COORDINATOR_IPV4",
+        "worker_host_dns_ipv4": "WORKER_NAMESERVER",
+        "worker_host_ntp_ipv4": "WORKER_NTP_IPV4",
+        "worker_host_site_prefixes": "WORKER_SITE_PREFIXES",
+        "worker_host_admin_key": "WORKER_SSH_KEY",
+        "worker_host_courier_key": "WORKER_COURIER_KEY",
+        "worker_host_node_version": "WORKER_NODE_VERSION",
+        "worker_host_node_url": "WORKER_NODE_URL",
+        "worker_host_node_sha256": "WORKER_NODE_SHA256",
+        "worker_host_opencode_url": "WORKER_OPENCODE_URL",
+        "worker_host_opencode_sha256": "WORKER_OPENCODE_SHA256",
+        "worker_host_orca_url": "WORKER_ORCA_URL",
+        "worker_host_orca_sha256": "WORKER_ORCA_SHA256",
+    }
+    for variable, env_key in mapping.items():
+        value = defaults[variable]
+        assert "lookup('ansible.builtin.ini'" in value
+        assert env_key in value
+        assert "worker_host_env_file" in value
+    assert "split(',')" in defaults["worker_host_site_prefixes"]
+    assert "reject('equalto', '')" in defaults["worker_host_site_prefixes"]
+
+
+def test_defaults_parse_site_prefixes(tmp_path):
+    env_file = tmp_path / "worker.env"
+    env_file.write_text("WORKER_SITE_PREFIXES= 203.0.113.0/24, 198.51.100.0/25 ,\n")
+    defaults = load_yaml(DEFAULTS_FILE)
+    variables = dict(load_yaml(VARS_FILE) or {})
+    variables["worker_host_env_file"] = str(env_file)
+    rendered = Templar(loader=DataLoader(), variables=variables).template(
+        trust_as_template(defaults["worker_host_site_prefixes"])
+    )
+    assert rendered == ["203.0.113.0/24", "198.51.100.0/25"]
+
+
+def test_validate_accepts_fictional_values():
+    assert validate_allows(FICTIONAL) is True
+
+
+@pytest.mark.parametrize("variable", [
+    "worker_host_coordinator_ipv4",
+    "worker_host_dns_ipv4",
+    "worker_host_ntp_ipv4",
+])
+@pytest.mark.parametrize("value", [
+    None,
+    "",
+    " ",
+    "0.0.0.0",
+    "0.0.0.0/0",
+    "192.0.2.0/24",
+    "192.0.2.10 ",
+    "192.0.2.10,198.51.100.1",
+    "any",
+    "256.1.1.1",
+    "127.0.0.1",
+])
+def test_missing_or_bad_network_value_is_refused(variable, value):
+    variables = dict(FICTIONAL)
+    variables[variable] = MISSING if value is None else value
+    assert validate_allows(variables) is False
+
+
+@pytest.mark.parametrize("value", ["10.0.0.0", "10.0.0.0/33", "x", "198.51.100.0/24 "])
+def test_bad_site_prefix_is_refused(value):
+    variables = dict(FICTIONAL)
+    variables["worker_host_site_prefixes"] = [value]
+    assert validate_allows(variables) is False
+
+
+@pytest.mark.parametrize("value", [
+    'command="x" ssh-ed25519 AAAA',
+    "ssh-ed25519 AAAA\nssh-ed25519 BBBB",
+    "",
+    "ssh-rsa AAAA",
+])
+def test_bad_key_is_refused(value):
+    variables = dict(FICTIONAL)
+    variables["worker_host_admin_key"] = value
+    assert validate_allows(variables) is False
+
+
+@pytest.mark.parametrize("variable,value", [
+    ("worker_host_node_url", "http://artifacts.example.test/node-v24.1.0-linux-x64.tar.xz"),
+    ("worker_host_node_url", "https://artifacts.example.test/node-linux-x64.tar.xz"),
+    ("worker_host_node_sha256", "A" * 64),
+    ("worker_host_node_sha256", "1" * 63),
+    ("worker_host_node_version", "22.1.0"),
+])
+def test_bad_artifact_is_refused(variable, value):
+    variables = dict(FICTIONAL)
+    variables[variable] = value
+    assert validate_allows(variables) is False
+
+
+# --- firewall ---------------------------------------------------------------
+
+
+def test_input_rules_in_order():
+    chains, _ = nft_chains(render("nftables.conf.j2"))
+    assert chains["input"] == [
+        'iif "lo" accept',
+        "meta nfproto ipv6 drop",
+        "ct state established,related accept",
+        "ip saddr 192.0.2.10 tcp dport 22 ct state new accept",
+    ]
+
+
+def test_output_rules_in_order():
+    chains, _ = nft_chains(render("nftables.conf.j2"))
+    assert chains["output"] == [
+        'oif "lo" accept',
+        "meta nfproto ipv6 drop",
+        "ct state established,related accept",
+        "ip daddr 192.0.2.53 udp dport 53 accept",
+        "ip daddr 192.0.2.53 tcp dport 53 accept",
+        "ip daddr 192.0.2.123 udp dport 123 accept",
+        "ip daddr @blocked_ipv4 drop",
+        "tcp dport { 80, 443 } accept",
+    ]
+
+
+def test_forward_drops_everything():
+    chains, policies = nft_chains(render("nftables.conf.j2"))
+    assert chains["forward"] == []
+    assert policies["forward"] == "drop"
+
+
+@pytest.mark.parametrize("chain", ["input", "forward", "output"])
+def test_every_chain_policy_is_drop(chain):
+    _, policies = nft_chains(render("nftables.conf.j2"))
+    assert policies[chain] == "drop"
+
+
+@pytest.mark.parametrize("range_", FIXED_RANGES)
+def test_each_blocked_range_is_dropped(range_):
+    text = render("nftables.conf.j2")
+    chains, _ = nft_chains(text)
+    assert range_ in blocked_elements(text)
+    assert chains["output"].index("ip daddr @blocked_ipv4 drop") < chains["output"].index(
+        "tcp dport { 80, 443 } accept"
+    )
+
+
+def test_site_prefixes_are_blocked():
+    text = render("nftables.conf.j2")
+    elements = blocked_elements(text)
+    assert elements[-2:] == ["203.0.113.0/24", "198.51.100.0/25"]
+    assert elements[: len(FIXED_RANGES)] == FIXED_RANGES
+
+
+def test_no_site_prefixes_keeps_fixed_ranges():
+    text = render("nftables.conf.j2", {"worker_host_site_prefixes": []})
+    assert blocked_elements(text) == FIXED_RANGES
+
+
+def test_ipv6_is_dropped_after_loopback():
+    chains, _ = nft_chains(render("nftables.conf.j2"))
+    assert chains["input"][:2] == ['iif "lo" accept', "meta nfproto ipv6 drop"]
+    assert chains["output"][:2] == ['oif "lo" accept', "meta nfproto ipv6 drop"]
+
+
+def test_ipv6_sysctl_disabled():
+    text = render("sysctl-worker-host.conf.j2")
+    assert "net.ipv6.conf.all.disable_ipv6 = 1" in text
+    assert "net.ipv6.conf.default.disable_ipv6 = 1" in text
+
+
+def test_ssh_only_from_coordinator():
+    chains, _ = nft_chains(render("nftables.conf.j2"))
+    ssh_rules = [rule for rule in chains["input"] if "tcp dport 22" in rule]
+    assert ssh_rules == ["ip saddr 192.0.2.10 tcp dport 22 ct state new accept"]
+    allowed = [rule for rule in chains["input"] if rule.endswith("accept")]
+    assert allowed[0] == 'iif "lo" accept'
+    for rule in allowed[1:]:
+        assert "ct state established,related" in rule or "ip saddr 192.0.2.10" in rule
+
+
+def test_dns_and_ntp_only_to_named_servers():
+    chains, _ = nft_chains(render("nftables.conf.j2"))
+    output = chains["output"]
+    assert [rule for rule in output if "dport 53" in rule] == [
+        "ip daddr 192.0.2.53 udp dport 53 accept",
+        "ip daddr 192.0.2.53 tcp dport 53 accept",
+    ]
+    assert [rule for rule in output if "dport 123" in rule] == [
+        "ip daddr 192.0.2.123 udp dport 123 accept",
+    ]
+
+
+def test_web_allowed_only_after_blocked_ranges():
+    chains, _ = nft_chains(render("nftables.conf.j2"))
+    output = chains["output"]
+    web = [index for index, rule in enumerate(output) if "dport { 80, 443 }" in rule]
+    assert web == [len(output) - 1]
+    assert output.index("ip daddr @blocked_ipv4 drop") < web[0]
+
+
+@pytest.mark.parametrize("variable", [
+    "worker_host_coordinator_ipv4",
+    "worker_host_dns_ipv4",
+    "worker_host_ntp_ipv4",
+])
+@pytest.mark.parametrize("value", [
+    None,
+    "",
+    " ",
+    "0.0.0.0",
+    "0.0.0.0/0",
+    "192.0.2.0/24",
+    "192.0.2.10 ",
+    "192.0.2.10,198.51.100.1",
+    "any",
+    "256.1.1.1",
+    "127.0.0.1",
+])
+def test_missing_or_bad_value_never_renders(variable, value):
+    variables = dict(FICTIONAL)
+    variables[variable] = MISSING if value is None else value
+    with pytest.raises(AnsibleError):
+        render("nftables.conf.j2", variables)
+
+
+@pytest.mark.parametrize("value", ["10.0.0.0", "10.0.0.0/33", "x"])
+def test_bad_site_prefix_never_renders(value):
+    with pytest.raises(AnsibleError):
+        render("nftables.conf.j2", {"worker_host_site_prefixes": [value]})
+
+
+def test_firewalld_off_and_ruleset_validated():
+    firewall = list(tasks_of(TASKS / "firewall.yml"))
+    nft = next(arguments for module, arguments, _ in firewall if module == "ansible.builtin.template"
+               and arguments["dest"] == "/etc/sysconfig/nftables.conf")
+    assert nft["validate"] == "/usr/sbin/nft -c -f %s"
+    assert nft["owner"] == "root" and nft["group"] == "root" and nft["mode"] == "0600"
+    firewalld = next(arguments for module, arguments, _ in firewall
+                     if module == "ansible.builtin.systemd_service" and arguments["name"] == "firewalld")
+    assert firewalld["state"] == "stopped"
+    assert firewalld["enabled"] is False
+    assert firewalld["masked"] is True
+    sysctl = next(task for module, arguments, task in firewall if module == "ansible.builtin.template"
+                  and arguments["dest"] == "/etc/sysctl.d/90-worker-host.conf")
+    assert sysctl["notify"] == "Apply sysctl"
+    assert firewall[-1][0] == "ansible.builtin.meta"
+    assert firewall[-1][1] == "flush_handlers"
+
+
+# --- accounts and SSH -------------------------------------------------------
+
+
+def test_worker_account_has_no_login_or_privilege():
+    _, module, arguments, task = task_named("Create the worker account")
+    assert module == "ansible.builtin.user"
+    assert arguments["group"] == "worker"
+    assert arguments["groups"] == ""
+    assert arguments["append"] is False
+    assert arguments["system"] is True
+    assert arguments["shell"] == "/sbin/nologin"
+    assert arguments["home"] == "/var/lib/orca-worker"
+    assert arguments["create_home"] is False
+    assert arguments["password_lock"] is True
+
+
+def test_courier_account_rights():
+    _, module, arguments, task = task_named("Create the courier account")
+    assert module == "ansible.builtin.user"
+    assert arguments["groups"] == "worker"
+    assert arguments["append"] is False
+    assert arguments["shell"] == "/bin/bash"
+    assert arguments["home"] == "/home/courier"
+    assert arguments["create_home"] is True
+    assert arguments["password_lock"] is True
+    assert "system" not in arguments
+
+
+def test_admin_is_checked_not_created():
+    getent = [(arguments, task) for _, module, arguments, task in role_tasks()
+              if module == "ansible.builtin.getent"]
+    assert any(arguments.get("key") == "admin" and arguments.get("database") == "passwd"
+               for arguments, _ in getent)
+    assert any(arguments.get("key") == "wheel" and arguments.get("database") == "group"
+               for arguments, _ in getent)
+    assert not any(module == "ansible.builtin.user" and arguments.get("name") == "admin"
+                   for _, module, arguments, _ in role_tasks())
+    text = "\n".join(str(assertion) for assertion in asserts_of(TASKS / "accounts.yml"))
+    assert "admin" in text and "wheel" in text
+
+
+def test_no_sudo_or_docker_for_worker_or_courier():
+    for _, module, arguments, _ in role_tasks():
+        if not isinstance(arguments, dict):
+            continue
+        if module in ("ansible.builtin.user", "ansible.builtin.group"):
+            name = arguments.get("name")
+            groups = arguments.get("groups") or ""
+            if isinstance(groups, list):
+                groups = ",".join(groups)
+            groups = {group.strip() for group in str(groups).split(",") if group.strip()}
+            if module == "ansible.builtin.group":
+                groups.add(name)
+            assert not groups & {"wheel", "docker", "sudo"}
+        if module == "ansible.builtin.user":
+            assert not groups & {"docker", "sudo"}
+        for key in ("path", "dest"):
+            assert not str(arguments.get(key, "")).startswith("/etc/sudoers")
+    assert "wheel" not in " ".join(
+        str(arguments) for _, module, arguments, _ in role_tasks() if module == "ansible.builtin.user"
+    )
+
+
+def test_authorized_keys_are_root_owned():
+    templates = {
+        arguments["dest"]: arguments
+        for _, module, arguments, _ in role_tasks()
+        if module == "ansible.builtin.template" and "authorized_keys" in arguments.get("dest", "")
+    }
+    assert set(templates) == {
+        "/etc/ssh/authorized_keys/admin",
+        "/etc/ssh/authorized_keys/courier",
+    }
+    for arguments in templates.values():
+        assert arguments["owner"] == "root"
+        assert arguments["group"] == "root"
+        assert arguments["mode"] == "0644"
+    directory = next(arguments for _, module, arguments, _ in role_tasks()
+                     if module == "ansible.builtin.file"
+                     and arguments.get("path") == "/etc/ssh/authorized_keys")
+    assert directory["owner"] == "root" and directory["group"] == "root"
+    assert directory["mode"] == "0755" and directory["state"] == "directory"
+
+
+def test_courier_key_options():
+    text = render("authorized-keys-courier.j2")
+    prefix = 'restrict,port-forwarding,permitopen="127.0.0.1:6792" '
+    assert text.startswith(prefix)
+    assert text[len(prefix):].strip() == FICTIONAL["worker_host_courier_key"]
+
+
+def test_sshd_settings():
+    text = render("sshd-worker-host.conf.j2")
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    courier = lines.index("Match User courier")
+    assert lines[:courier] == SSHD_MAIN
+    assert lines[courier + 1:courier + 1 + len(SSHD_COURIER)] == SSHD_COURIER
+    assert lines[courier + 1 + len(SSHD_COURIER):] == ["Match all"]
+    assert lines[-1] == "Match all"
+
+
+def test_sshd_checked_before_reload():
+    tasks = list(tasks_of(TASKS / "ssh.yml"))
+    sshd_index = next(index for index, (module, arguments, _) in enumerate(tasks)
+                      if module == "ansible.builtin.template"
+                      and arguments["dest"] == "/etc/ssh/sshd_config.d/10-worker-host.conf")
+    check_index = next(index for index, (module, arguments, _) in enumerate(tasks)
+                       if module == "ansible.builtin.command" and "/usr/sbin/sshd -t" in str(arguments))
+    assert sshd_index < check_index
+    sshd = tasks[sshd_index][1]
+    assert sshd["owner"] == "root" and sshd["group"] == "root" and sshd["mode"] == "0600"
+    assert tasks[sshd_index][2]["notify"] == "Reload sshd"
+    assert tasks[check_index][2]["changed_when"] is False
+    keys = [index for index, (module, arguments, _) in enumerate(tasks)
+            if module == "ansible.builtin.template" and "authorized_keys" in arguments.get("dest", "")]
+    assert keys and max(keys) < sshd_index
+
+
+# --- packages, host files and runtimes --------------------------------------
+
+
+def test_docker_and_unattended_upgrades_absent():
+    dnf = [(arguments, task) for _, module, arguments, task in role_tasks()
+           if module == "ansible.builtin.dnf"]
+    absent = [arguments for arguments, _ in dnf if arguments.get("state") == "absent"]
+    assert absent
+    packages = {name for arguments in absent for name in arguments["name"]}
+    assert {"docker-ce", "docker-ce-cli", "containerd.io", "moby-engine", "podman-docker",
+            "dnf-automatic"} <= packages
+    present = {name for arguments, _ in dnf if arguments.get("state") == "present"
+               for name in arguments["name"]}
+    assert {"python3", "git-core", "nftables", "chrony", "tar", "xz", "curl", "util-linux"} <= present
+
+
+EXPECTED_PATHS = {
+    "/etc/sysctl.d/90-worker-host.conf": ("root", "root", "0644"),
+    "/etc/sysconfig/nftables.conf": ("root", "root", "0600"),
+    "/etc/ssh/authorized_keys": ("root", "root", "0755"),
+    "/etc/ssh/authorized_keys/admin": ("root", "root", "0644"),
+    "/etc/ssh/authorized_keys/courier": ("root", "root", "0644"),
+    "/etc/ssh/sshd_config.d/10-worker-host.conf": ("root", "root", "0600"),
+    "/home/courier/.gitconfig": ("root", "root", "0644"),
+    "/var/lib/orca-worker": ("worker", "worker", "0750"),
+    "/var/lib/orca-worker/repos": ("worker", "worker", "0750"),
+    "/var/lib/orca-worker/worktrees": ("worker", "worker", "0750"),
+    "/var/lib/orca-worker/orca-serve": ("worker", "worker", "0700"),
+    "/var/lib/orca-worker/config": ("worker", "worker", "0700"),
+    "/var/lib/orca-worker/config/git": ("worker", "worker", "0700"),
+    "/var/lib/orca-worker/data": ("worker", "worker", "0700"),
+    "/var/lib/orca-worker/cache": ("worker", "worker", "0700"),
+    "/var/lib/orca-worker/state": ("worker", "worker", "0700"),
+    "/srv": ("root", "root", "0755"),
+    "/srv/orca-context": ("courier", "worker", "0750"),
+    "/etc/systemd/journald.conf.d": ("root", "root", "0755"),
+    "/etc/systemd/journald.conf.d/10-worker-host.conf": ("root", "root", "0644"),
+    "/etc/chrony.conf": ("root", "root", "0644"),
+    "/opt/orca-worker": ("root", "root", "0755"),
+    "/opt/orca-worker/bin": ("root", "root", "0755"),
+    "/opt/orca-worker/downloads": ("root", "root", "0755"),
+    "/opt/orca-worker/downloads/node-v24.1.0-linux-x64.tar.xz": ("root", "root", "0644"),
+    "/opt/orca-worker/downloads/opencode-2.1.4-linux-x64.tar.gz": ("root", "root", "0644"),
+    "/opt/orca-worker/downloads/orca-1.4.281-linux-x64.tar.gz": ("root", "root", "0644"),
+    "/opt/orca-worker/node-v24.1.0": ("root", "root", "0755"),
+    "/opt/orca-worker/opencode-2.1.4": ("root", "root", "0755"),
+    "/opt/orca-worker/orca-1.4.281": ("root", "root", "0755"),
+    "/opt/orca-worker/bin/node": ("root", "root", "0777"),
+    "/opt/orca-worker/bin/npm": ("root", "root", "0777"),
+    "/opt/orca-worker/bin/npx": ("root", "root", "0777"),
+    "/opt/orca-worker/bin/opencode": ("root", "root", "0777"),
+    "/etc/systemd/system/orca-worker.service": ("root", "root", "0644"),
+}
+
+
+def path_arguments():
+    """Yield (rendered path, arguments) for every file or template task, expanding loops."""
+    for _, module, arguments, task in role_tasks():
+        if module not in ("ansible.builtin.template", "ansible.builtin.file", "ansible.builtin.get_url"):
+            continue
+        if not isinstance(arguments, dict):
+            continue
+        path = arguments.get("dest", arguments.get("path"))
+        if not path or "owner" not in arguments:
+            continue
+        if "{{ item }}" in path and task.get("loop"):
+            for item in task["loop"]:
+                variables = dict(FICTIONAL)
+                variables["item"] = item
+                yield render_value(path, variables), arguments
+        else:
+            yield render_value(path, FICTIONAL), arguments
+
+
+def test_managed_paths_owners_and_modes():
+    paths = {}
+    for path, arguments in path_arguments():
+        paths[path] = (
+            arguments["owner"],
+            arguments["group"],
+            render_value(arguments["mode"], FICTIONAL),
+        )
+    assert paths == EXPECTED_PATHS
+
+
+def test_downloads_are_pinned_and_checksummed():
+    downloads = [(arguments, task) for _, module, arguments, task in role_tasks()
+                 if module == "ansible.builtin.get_url"]
+    assert len(downloads) == 3
+    for arguments, _ in downloads:
+        assert arguments["url"].startswith("{{ worker_host_") and arguments["url"].endswith("_url }}")
+        assert arguments["checksum"].startswith("sha256:{{ worker_host_")
+        assert arguments["checksum"].endswith("_sha256 }}")
+        assert arguments["dest"].startswith("/opt/orca-worker/downloads/")
+        assert arguments["owner"] == "root" and arguments["group"] == "root"
+        assert arguments["mode"] == "0644"
+        assert not arguments.get("validate_certs") is False
+
+
+def test_unarchive_only_from_verified_downloads():
+    downloads = {
+        render_value(arguments["dest"], FICTIONAL)
+        for _, module, arguments, _ in role_tasks()
+        if module == "ansible.builtin.get_url"
+    }
+    archives = [(arguments, task) for _, module, arguments, task in role_tasks()
+                if module == "ansible.builtin.unarchive"]
+    assert len(archives) == 3
+    for arguments, _ in archives:
+        assert arguments["remote_src"] is True
+        assert render_value(arguments["src"], FICTIONAL) in downloads
+        assert arguments["dest"].startswith("/opt/orca-worker/")
+        assert arguments["owner"] == "root" and arguments["group"] == "root"
+
+
+def test_runtimes_are_root_owned():
+    for path, arguments in path_arguments():
+        if path.startswith("/opt/orca-worker"):
+            assert arguments["owner"] == "root" and arguments["group"] == "root"
+
+
+def test_journal_capped_at_1g():
+    text = render("journald-worker-host.conf.j2")
+    assert "[Journal]" in text
+    assert "SystemMaxUse=1G" in text
+
+
+def test_chrony_uses_only_named_server():
+    text = render("chrony.conf.j2")
+    assert "server 192.0.2.123 iburst" in text
+    assert "driftfile /var/lib/chrony/drift" in text
+    assert "makestep 1.0 3" in text
+    assert "rtcsync" in text
+    assert not re.search(r"(?m)^pool\s", text)
+    assert len(re.findall(r"(?m)^server\s", text)) == 1
+
+
+# --- service, handlers and order --------------------------------------------
+
+
+def test_service_hardening_settings():
+    sections = unit_sections(render("orca-worker.service.j2"))
+    service = sections["Service"]
+    for setting in HARDENING:
+        key, value = setting.split("=", 1)
+        assert [item for item in service if item == (key, value)] == [(key, value)]
+
+
+def test_service_runs_as_worker():
+    sections = unit_sections(render("orca-worker.service.j2"))
+    assert unit_values(sections, "Service", "User") == ["worker"]
+    assert unit_values(sections, "Service", "Group") == ["worker"]
+    assert unit_values(sections, "Service", "WorkingDirectory") == ["/var/lib/orca-worker"]
+
+
+def test_service_writes_only_state_dir():
+    sections = unit_sections(render("orca-worker.service.j2"))
+    assert unit_values(sections, "Service", "ProtectSystem") == ["strict"]
+    assert unit_values(sections, "Service", "ProtectHome") == ["yes"]
+    assert unit_values(sections, "Service", "ReadWritePaths") == ["/var/lib/orca-worker"]
+
+
+def test_no_memory_deny_write_execute():
+    assert "MemoryDenyWriteExecute" not in render("orca-worker.service.j2")
+
+
+def test_no_privileged_exec_prefixes():
+    sections = unit_sections(render("orca-worker.service.j2"))
+    for key, value in sections["Service"]:
+        if key.startswith(("ExecStart", "ExecStop")):
+            assert not value.startswith(("+", "!", "@"))
+
+
+def test_service_requires_and_follows_nftables():
+    sections = unit_sections(render("orca-worker.service.j2"))
+    assert unit_values(sections, "Unit", "Requires") == ["nftables.service"]
+    after = unit_values(sections, "Unit", "After")[0].split()
+    assert after.index("nftables.service") < after.index("network-online.target")
+    assert unit_values(sections, "Unit", "Wants") == ["network-online.target"]
+    assert unit_values(sections, "Install", "WantedBy") == ["multi-user.target"]
+
+
+def test_firewall_loaded_before_service():
+    imports = [arguments for module, arguments, _ in tasks_of(TASKS / "main.yml")
+               if module == "ansible.builtin.import_tasks"]
+    assert imports == [
+        "validate.yml",
+        "packages.yml",
+        "accounts.yml",
+        "ssh.yml",
+        "files.yml",
+        "runtimes.yml",
+        "firewall.yml",
+        "service.yml",
+    ]
+    firewall = list(tasks_of(TASKS / "firewall.yml"))
+    assert firewall[-1][0] == "ansible.builtin.meta"
+    assert firewall[-1][1] == "flush_handlers"
+    service = next(arguments for module, arguments, _ in tasks_of(TASKS / "service.yml")
+                   if module == "ansible.builtin.systemd_service" and arguments.get("name") == "orca-worker")
+    assert service["enabled"] is True and service["state"] == "started"
+
+
+def test_every_notify_has_a_handler():
+    handlers = {
+        task["name"]
+        for task in load_yaml(HANDLERS_FILE) or []
+        if "name" in task
+    }
+    used = set()
+    for _, _, _, task in role_tasks():
+        notify = task.get("notify", [])
+        if isinstance(notify, str):
+            notify = [notify]
+        used.update(notify)
+    assert used <= handlers
+    assert handlers <= used
+
+
+def test_second_render_is_identical():
+    for template in sorted(TEMPLATES.glob("*")):
+        first = render(template.name)
+        second = render(template.name)
+        assert first == second
+        assert "ansible_managed" not in first
+        assert not re.search(r"\b\d{4}-\d{2}-\d{2}\b", first)
+
+
+# --- ansible/worker.yml -----------------------------------------------------
+
+
+def worker_plays():
+    plays = load_yaml(WORKER_PLAYBOOK)
+    assert isinstance(plays, list) and len(plays) == 2
+    return plays
+
+
+def worker_action_assertion():
+    for task in worker_plays()[0].get("pre_tasks", []):
+        if "ansible.builtin.assert" in task:
+            return task["ansible.builtin.assert"]
+    pytest.fail("no worker_action assertion")
+
+
+def test_worker_playbook_accepts_configure():
+    assertion = worker_action_assertion()
+    for action in ("provision", "start", "destroy", "configure"):
+        assert holds(assertion["that"], {"worker_action": action}) is True
+    assert holds(assertion["that"], {"worker_action": "bogus"}) is False
+    assert holds(assertion["that"], {}) is False
+
+
+def test_lifecycle_role_skipped_for_configure():
+    roles = worker_plays()[0]["roles"]
+    assert [role["role"] if isinstance(role, dict) else role for role in roles] == ["worker_vm"]
+    when = next(role["when"] for role in roles if isinstance(role, dict))
+    assert holds(when, {"worker_action": "configure"}) is False
+    assert holds(when, {"worker_action": "provision"}) is True
+
+
+def test_worker_host_added_at_run_time_outside_pve():
+    plays = worker_plays()
+    add_hosts = [task["ansible.builtin.add_host"] for task in plays[0].get("tasks", [])
+                 if "ansible.builtin.add_host" in task]
+    assert len(add_hosts) == 1
+    add_host = add_hosts[0]
+    assert add_host["name"] == "orca-worker-host"
+    assert add_host["groups"] == ["worker_host"]
+    assert add_host["ansible_user"] == "admin"
+    assert add_host["ansible_host"] == "{{ worker_host_address }}"
+    assert "pve" not in str(add_host.get("groups", []))
+    assert "pve" not in str(plays[0].get("hosts"))
+
+
+def test_configure_play_targets_only_worker_host():
+    play = worker_plays()[1]
+    assert play["name"] == "Configure the worker host"
+    assert play["hosts"] == "worker_host"
+    assert play["become"] is True
+    assert play["gather_facts"] is True
+    assert play["roles"] == [{"role": "worker_host"}]
+    assert "pve" not in str(play["hosts"])
+    for task in play.get("tasks", []) + play.get("pre_tasks", []):
+        assert "pve" not in str(task.get("groups", ""))
+
+
+# --- ansible/tests/verify_worker.yml ----------------------------------------
+
+
+VERIFY_CHECKS = [
+    "Read the worker service identity",
+    "Check the service has no capabilities or new privileges",
+    "Check the worker cannot write system paths",
+    "Check the worker cannot write the context directory",
+    "Check the worker can write its state directory",
+    "Check the worker cannot reach the LAN",
+    "Check the worker can reach public HTTPS",
+    "Check the worker has no sudo or Docker",
+    "Check the service resource limits",
+    "Check the service listens on loopback only",
+    "Check IPv6 is disabled",
+    "Reboot the worker host",
+    "Check the firewall and service after reboot",
+]
+
+
+def verify_tasks():
+    tasks = []
+    for play in load_yaml(VERIFY_WORKER):
+        for key in ("pre_tasks", "tasks", "post_tasks"):
+            if key in play:
+                tasks.extend(_flatten(play[key]))
+    return list(tasks)
+
+
+def test_verify_has_every_check_in_order():
+    names = [task.get("name") for _, _, task in verify_tasks()]
+    positions = [names.index(name) for name in VERIFY_CHECKS]
+    assert positions == sorted(positions)
+    assert len(set(positions)) == len(VERIFY_CHECKS)
+
+
+def test_verify_reboots_then_rechecks():
+    tasks = verify_tasks()
+    names = [task.get("name") for _, _, task in tasks]
+    reboot = names.index("Reboot the worker host")
+    recheck = names.index("Check the firewall and service after reboot")
+    assert reboot < recheck
+    assert any(module == "ansible.builtin.reboot" for module, _, task in tasks if task.get("name") == "Reboot the worker host")
+    assert recheck == len(names) - 1
+
+
+def test_verify_checks_run_inside_the_service():
+    write_checks = {
+        "Check the worker cannot write system paths",
+        "Check the worker cannot write the context directory",
+        "Check the worker can write its state directory",
+    }
+    lan_checks = {"Check the worker cannot reach the LAN"}
+    for module, arguments, task in verify_tasks():
+        if task.get("name") not in write_checks | lan_checks:
+            continue
+        assert module in ("ansible.builtin.command", "ansible.builtin.shell")
+        argv = arguments.get("argv") if isinstance(arguments, dict) else None
+        assert argv, task["name"]
+        assert "nsenter" in argv[0]
+        assert "--target" in argv and "--setuid" in argv
+
+
+def test_verify_changes_nothing():
+    for module, _, task in verify_tasks():
+        if module in ("ansible.builtin.command", "ansible.builtin.shell"):
+            assert task.get("changed_when") is False, task.get("name")
+
+
+def test_verify_targets_only_worker_host():
+    plays = load_yaml(VERIFY_WORKER)
+    assert plays[1]["hosts"] == "worker_host"
+    text = VERIFY_WORKER.read_text()
+    assert "vault" not in text
+    assert "config/ssh" not in text
+    assert "hosts: pve" not in text
+    assert "groups: [pve]" not in text
+
+
+# --- documentation ----------------------------------------------------------
+
+
+def test_docs_cover_configure_and_live_check():
+    section = docs_section()
+    assert "worker_action=configure" in section
+    assert "ansible/worker.yml" in section
+    assert "ansible/tests/verify_worker.yml" in section
+    assert "WORKER_COORDINATOR_IPV4=192.0.2.10" in section
+    assert "WORKER_NTP_IPV4=192.0.2.123" in section
+    assert "WORKER_SITE_PREFIXES=203.0.113.0/24" in section
+    assert "WORKER_NAMESERVER" in section
+
+
+def test_docs_do_not_claim_selinux_confinement():
+    section = docs_section()
+    assert "SELinux does not confine the worker" in section
+    assert not re.search(r"SELinux (confines|sandboxes|restricts) the worker", section)
+
+
+def test_docs_cover_courier_fetch_by_full_sha():
+    section = docs_section()
+    assert "git fetch courier@" in section
+    assert "git cat-file -e" in section
+    assert "full 40-character commit SHA" in section
+    assert "never a branch name" in section
+
+
+def test_docs_cover_host_key_pinning_and_replacement():
+    section = docs_section()
+    assert "HostKeyAlias" in section
+    assert "known_hosts" in section
+    assert "ssh-keygen -R" in section
+    assert "fingerprint" in section.lower()
+
+
+def test_docs_use_fictional_addresses():
+    section = docs_section()
+    allowed = [
+        ipaddress.ip_network("192.0.2.0/24"),
+        ipaddress.ip_network("198.51.100.0/24"),
+        ipaddress.ip_network("203.0.113.0/24"),
+    ]
+    allowed += [ipaddress.ip_network(range_) for range_ in FIXED_RANGES]
+    for literal in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", section):
+        address = ipaddress.ip_address(literal)
+        assert address == ipaddress.ip_address("127.0.0.1") or any(
+            address in network for network in allowed
+        ), literal

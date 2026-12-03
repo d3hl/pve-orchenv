@@ -1,0 +1,22 @@
+# Managed by Ansible (worker_host role). The file name sorts before the distribution's
+# drop-ins, so these settings win; Match all keeps the courier block from leaking.
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+AllowUsers admin courier
+AllowAgentForwarding no
+AllowTcpForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+
+Match User courier
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:6792
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTTY no
+
+Match all

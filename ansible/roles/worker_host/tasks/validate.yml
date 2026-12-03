@@ -1,0 +1,57 @@
+---
+# Fixed validation, run before any change. Missing or malformed operator values stop the
+# run; no value here can widen a firewall rule.
+- name: Validate the coordinator, resolver and NTP addresses
+  ansible.builtin.assert:
+    that:
+      - worker_host_coordinator_ipv4 is string
+      - worker_host_coordinator_ipv4 is match(worker_host_ipv4_pattern)
+      - not worker_host_coordinator_ipv4.startswith('0.')
+      - not worker_host_coordinator_ipv4.startswith('127.')
+      - worker_host_dns_ipv4 is string
+      - worker_host_dns_ipv4 is match(worker_host_ipv4_pattern)
+      - not worker_host_dns_ipv4.startswith('0.')
+      - not worker_host_dns_ipv4.startswith('127.')
+      - worker_host_ntp_ipv4 is string
+      - worker_host_ntp_ipv4 is match(worker_host_ipv4_pattern)
+      - not worker_host_ntp_ipv4.startswith('0.')
+      - not worker_host_ntp_ipv4.startswith('127.')
+    fail_msg: coordinator, resolver and NTP must each be one IPv4 host address
+    quiet: true
+
+- name: Validate the blocked site prefixes
+  ansible.builtin.assert:
+    that:
+      - worker_host_site_prefixes is iterable
+      - worker_host_site_prefixes is not string
+      - worker_host_site_prefixes | reject('match', worker_host_prefix_pattern) | list | length == 0
+    fail_msg: every site prefix must be one IPv4 network with a /1 to /32 prefix
+    quiet: true
+
+- name: Validate the admin and courier SSH keys
+  ansible.builtin.assert:
+    that:
+      - worker_host_admin_key is string
+      - worker_host_admin_key is match('^(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+( [^\r\n]*)?$')
+      - worker_host_admin_key is not search('[\r\n]')
+      - worker_host_courier_key is string
+      - worker_host_courier_key is match('^(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+( [^\r\n]*)?$')
+      - worker_host_courier_key is not search('[\r\n]')
+    fail_msg: the admin and courier keys must each be one ssh-ed25519 or ecdsa-sha2-nistp256 key
+    quiet: true
+
+- name: Validate the pinned runtime versions and artifacts
+  ansible.builtin.assert:
+    that:
+      - worker_host_node_version is match('^24[.][0-9]+[.][0-9]+$')
+      - worker_host_node_url is match('^https://')
+      - worker_host_node_version in worker_host_node_url
+      - worker_host_node_sha256 is match('^[0-9a-f]{64}$')
+      - worker_host_opencode_url is match('^https://')
+      - worker_host_opencode_version in worker_host_opencode_url
+      - worker_host_opencode_sha256 is match('^[0-9a-f]{64}$')
+      - worker_host_orca_url is match('^https://')
+      - worker_host_orca_version in worker_host_orca_url
+      - worker_host_orca_sha256 is match('^[0-9a-f]{64}$')
+    fail_msg: runtime versions, https URLs and 64-character lowercase SHA-256 values are required
+    quiet: true

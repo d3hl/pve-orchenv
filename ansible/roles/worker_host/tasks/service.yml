@@ -1,0 +1,19 @@
+---
+- name: Install the worker service unit
+  ansible.builtin.template:
+    src: orca-worker.service.j2
+    dest: /etc/systemd/system/orca-worker.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart orca-worker
+
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Enable and start the worker service
+  ansible.builtin.systemd_service:
+    name: orca-worker
+    enabled: true
+    state: started
