@@ -312,11 +312,11 @@ when an artifact URL or checksum is wrong. No such value can widen a firewall ru
 
 | Account | Purpose | Rights |
 |---|---|---|
-| `admin` | operator, created by cloud-init | wheel member; key-only SSH from the coordinator |
+| `admin` | operator, created by cloud-init | passwordless sudo through cloud-init's rule in `/etc/sudoers.d/90-cloud-init-users`, not `wheel`; key-only SSH from the coordinator |
 | `worker` | runs the Orca service | no login shell, no home, no wheel, no sudo, no Docker |
 | `courier` | fetches results into the coordinator | group `worker`, bash, loopback-only TCP forward to the service |
 
-The role never creates or edits `admin`. It checks that `admin` exists and is a wheel member.
+The role never creates or edits `admin`. It checks that `admin` exists and that `/etc/sudoers.d/90-cloud-init-users` holds cloud-init's line `admin ALL=(ALL) NOPASSWD:ALL`, reading the file without changing it. The AlmaLinux 10 GenericCloud image's cloud-init gives its default user the groups `adm` and `systemd-journal`, not `wheel`, and grants passwordless sudo through that file; `wheel`'s own sudo rule would ask for a password, and `admin` has none.
 
 ### Host files
 
