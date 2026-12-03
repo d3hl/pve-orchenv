@@ -1210,7 +1210,19 @@ def _socket_factory_raising(error_factory):
 
     return lambda *args, **kwargs: _Socket()
 
+def _socket_factory_recording(connect_error=None):
+    calls = {"timeouts": [], "connects": []}
 
+    class _Socket:
+        def settimeout(self, value):
+            calls["timeouts"].append(value)
+
+        def connect(self, address):
+            calls["connects"].append(address)
+            if connect_error is not None:
+                raise connect_error()
+    return (lambda *args, **kwargs: _Socket()), calls
+                    
 def test_verify_system_write_probe_skips_private_tmp():
     _, _, task = verify_task_named("Check the worker cannot write system paths")
     assert task["loop"] == ["/etc", "/usr/local", "/opt/orca-worker", "/usr"]
@@ -1362,7 +1374,21 @@ def test_lan_probe_script_refused_returns_11():
     assert rc == 11
     assert holds(lan_probe_failed_when(), {"verify_lan": {"rc": rc}}) is False
 
+def test_lan_probe_script_mocked_connect_returns_0():
+    factory, calls = _socket_factory_recording()
+    rc = run_lan_probe("192.0.2.1", 443, socket_factory=factory)
+    assert rc == 0
+    assert calls["connects"] == [("192.0.2.1", 443)]
+    assert calls["timeouts"] == [5]
+    assert holds(lan_probe_failed_when(), {"verify_lan": {"rc": rc}}) is True
 
+def test_lan_probe_script_mocked_refusal_returns_11():
+    factory, calls = _socket_factory_recording(ConnectionRefusedError)
+    rc = run_lan_probe("192.0.2.1", 80, socket_factory=factory)
+    assert rc == 11
+    assert calls["connects"] == [("192.0.2.1", 80)]
+    assert holds(lan_probe_failed_when(), {"verify_lan": {"rc": rc}}) is False
+    
 def test_lan_probe_script_timeout_returns_10():
     factory = _socket_factory_raising(lambda: socket.timeout("timed out"))
     rc = run_lan_probe("192.0.2.1", 80, socket_factory=factory)
@@ -1393,6 +1419,9 @@ def test_lan_probe_tests_catch_a_bypass():
     finally:
         listener.close()
     assert rc == 10
+    factory, calls = _socket_factory_recording()
+    assert run_lan_probe("192.0.2.1", 443, socket_factory=factory, script=bypass) == 10
+    assert calls["connects"] == []     
 
 
 def test_verify_https_requires_exactly_success():
