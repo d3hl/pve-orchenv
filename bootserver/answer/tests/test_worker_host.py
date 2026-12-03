@@ -114,6 +114,49 @@ SSHD_COURIER = [
     "PermitTTY no",
 ]
 
+BASE_PACKAGES = {
+    "python3",
+    "git-core",
+    "nftables",
+    "chrony",
+    "tar",
+    "xz",
+    "curl",
+    "util-linux",
+}
+
+ELECTRON_LIBRARIES = {
+    "alsa-lib",
+    "atk",
+    "at-spi2-atk",
+    "at-spi2-core",
+    "cairo",
+    "cups-libs",
+    "gtk3",
+    "libX11",
+    "libxcb",
+    "libXcomposite",
+    "libXdamage",
+    "libXext",
+    "libXfixes",
+    "libxkbcommon",
+    "libXrandr",
+    "mesa-libgbm",
+    "nspr",
+    "nss",
+    "nss-util",
+    "pango",
+}
+
+ABSENT_PACKAGES = {
+    "docker-ce",
+    "docker-ce-cli",
+    "containerd.io",
+    "moby-engine",
+    "podman-docker",
+    "dnf-automatic",
+}
+
 HARDENING = [
     "NoNewPrivileges=yes",
     "CapabilityBoundingSet=",
@@ -838,6 +881,30 @@ def test_docker_and_unattended_upgrades_absent():
     assert {"python3", "git-core", "nftables", "chrony", "tar", "xz", "curl", "util-linux"} <= present
 
 
+def test_worker_host_package_sets_are_exact():
+    dnf = [(arguments, task) for _, module, arguments, task in role_tasks()
+           if module == "ansible.builtin.dnf"]
+    present = {name for arguments, _ in dnf if arguments.get("state") == "present"
+               for name in arguments["name"]}
+    absent = {name for arguments, _ in dnf if arguments.get("state") == "absent"
+              for name in arguments["name"]}
+    assert present == BASE_PACKAGES | ELECTRON_LIBRARIES
+    assert absent == ABSENT_PACKAGES
+    for arguments, task in dnf:
+        assert arguments.get("state") in ("present", "absent"), task.get("name")
+
+
+def test_electron_libraries_have_their_own_task():
+    path, module, arguments, task = task_named(
+        "Install the shared libraries Electron's orca-ide links"
+    )
+    assert path == TASKS / "packages.yml"
+    assert module == "ansible.builtin.dnf"
+    assert arguments["state"] == "present"
+    assert set(arguments["name"]) == ELECTRON_LIBRARIES
+    assert len(arguments["name"]) == 20
+
+
 EXPECTED_PATHS = {
     "/etc/sysctl.d/90-worker-host.conf": ("root", "root", "0644"),
     "/etc/sysconfig/nftables.conf": ("root", "root", "0600"),
@@ -1219,6 +1286,132 @@ def test_firewall_loaded_before_service():
     assert service["enabled"] is True and service["state"] == "started"
 
 
+SERVICE_TASKS = [
+    "Install the worker service unit",
+    "Reload systemd",
+    "Enable and start the worker service",
+    "Run any pending worker service restart",
+    "Give the worker service time to settle",
+    "Read the worker service state",
+    "Check the worker service stays running",
+]
+
+SERVICE_STATE_ARGV = [
+    "/usr/bin/systemctl",
+    "show",
+    "orca-worker",
+    "--property=ActiveState",
+    "--property=SubState",
+    "--property=MainPID",
+    "--property=NRestarts",
+]
+
+SERVICE_FAIL_MSG = (
+    "orca-worker did not stay running after start; read journalctl -u orca-worker"
+)
+
+
+def test_service_tasks_in_order():
+    names = [task.get("name") for _, _, task in tasks_of(TASKS / "service.yml")]
+    assert names == SERVICE_TASKS
+
+
+def test_service_waits_after_pending_restart():
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    flush = tasks[3]
+    pause = tasks[4]
+    state = tasks[5]
+    assert flush[0] == "ansible.builtin.meta"
+    assert flush[1] == "flush_handlers"
+    assert pause[0] == "ansible.builtin.pause"
+    assert pause[1] == {"seconds": 5}
+    assert state[0] == "ansible.builtin.command"
+    assert state[1]["argv"] == SERVICE_STATE_ARGV
+    assert state[2].get("register") == "worker_host_service_state"
+    assert state[2]["changed_when"] is False
+
+
+def test_service_check_changes_nothing():
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    for module, arguments, task in tasks[3:]:
+        assert "notify" not in task, task.get("name")
+    reads = [(module, arguments, task) for module, arguments, task in tasks
+             if module in ("ansible.builtin.command", "ansible.builtin.shell")]
+    assert len(reads) == 1
+    assert reads[0][2]["name"] == "Read the worker service state"
+    assert reads[0][2]["changed_when"] is False
+
+
+def service_stay_up_assertion():
+    for assertion in asserts_of(TASKS / "service.yml"):
+        if "journalctl -u orca-worker" in str(assertion.get("fail_msg", "")):
+            return assertion
+    pytest.fail("no worker service stay-up assertion in service.yml")
+
+
+def test_service_check_message():
+    fail_msg = service_stay_up_assertion()["fail_msg"]
+    assert fail_msg == SERVICE_FAIL_MSG
+    assert "journalctl -u orca-worker" in fail_msg
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        pytest.param(
+            "MainPID=4242\nNRestarts=0\nActiveState=active\nSubState=running",
+            True,
+            id="healthy",
+        ),
+        pytest.param(
+            "MainPID=0\nNRestarts=0\nActiveState=active\nSubState=running",
+            False,
+            id="no-main-pid",
+        ),
+        pytest.param(
+            "MainPID=0\nNRestarts=5\nActiveState=failed\nSubState=failed",
+            False,
+            id="failed-with-restarts",
+        ),
+        pytest.param(
+            "MainPID=0\nNRestarts=0\nActiveState=inactive\nSubState=dead",
+            False,
+            id="inactive",
+        ),
+        pytest.param(
+            "MainPID=0\nNRestarts=2\nActiveState=activating\nSubState=auto-restart",
+            False,
+            id="activating-auto-restart",
+        ),
+        pytest.param(
+            "MainPID=4242\nNRestarts=1\nActiveState=active\nSubState=running",
+            False,
+            id="one-restart",
+        ),
+        pytest.param(
+            "MainPID=4242\nNRestarts=10\nActiveState=active\nSubState=running",
+            False,
+            id="ten-restarts",
+        ),
+        pytest.param(
+            "MainPID=0042\nNRestarts=0\nActiveState=active\nSubState=running",
+            False,
+            id="zero-padded-main-pid",
+        ),
+        pytest.param("", False, id="empty-output"),
+    ],
+)
+def test_service_stays_running(stdout, expected):
+    variables = {
+        "worker_host_service_state": {
+            "stdout": stdout,
+            "stdout_lines": stdout.splitlines(),
+        }
+    }
+    assertion = service_stay_up_assertion()
+    assert holds(assertion["that"], variables) is expected
+
+
 def test_every_notify_has_a_handler():
     handlers = {
         task["name"]
@@ -1306,6 +1499,8 @@ def test_configure_play_targets_only_worker_host():
 
 
 VERIFY_CHECKS = [
+    "Check the worker service is running",
+    "Check the runtimes resolve every shared library",
     "Read the worker service identity",
     "Check the service has no capabilities or new privileges",
     "Check the worker cannot write system paths",
@@ -1343,6 +1538,111 @@ def verify_task_named(name):
         if task.get("name") == name:
             return module, arguments, task
     pytest.fail(f"no verify task named {name!r}")
+
+
+VERIFY_SERVICE_STDOUT_CASES = [
+    (
+        "MainPID=4242\nNRestarts=0\nActiveState=active\nSubState=running",
+        False,
+    ),
+    (
+        "MainPID=0\nNRestarts=0\nActiveState=active\nSubState=running",
+        True,
+    ),
+    (
+        "MainPID=0\nNRestarts=5\nActiveState=failed\nSubState=failed",
+        True,
+    ),
+    (
+        "MainPID=0\nNRestarts=0\nActiveState=inactive\nSubState=dead",
+        True,
+    ),
+    (
+        "MainPID=0\nNRestarts=2\nActiveState=activating\nSubState=auto-restart",
+        True,
+    ),
+    (
+        "MainPID=4242\nNRestarts=1\nActiveState=active\nSubState=running",
+        False,
+    ),
+    (
+        "MainPID=4242\nNRestarts=10\nActiveState=active\nSubState=running",
+        False,
+    ),
+    (
+        "MainPID=0042\nNRestarts=0\nActiveState=active\nSubState=running",
+        True,
+    ),
+    ("", True),
+]
+
+
+def test_verify_checks_service_running_before_proc():
+    tasks = verify_tasks()
+    names = [task.get("name") for _, _, task in tasks]
+    module, arguments, task = verify_task_named("Check the worker service is running")
+    assert module == "ansible.builtin.command"
+    assert arguments["argv"] == [
+        "/usr/bin/systemctl",
+        "show",
+        "orca-worker",
+        "--property=ActiveState",
+        "--property=SubState",
+        "--property=MainPID",
+    ]
+    assert task.get("register") == "verify_service_running"
+    assert task["changed_when"] is False
+    running = names.index("Check the worker service is running")
+    for index, (_, checked_arguments, _) in enumerate(tasks):
+        text = str(checked_arguments)
+        if "/proc/" in text or "--target" in text:
+            assert running < index, names[index]
+    for stdout, expected in VERIFY_SERVICE_STDOUT_CASES:
+        variables = {
+            "verify_service_running": {
+                "stdout": stdout,
+                "stdout_lines": stdout.splitlines(),
+            }
+        }
+        assert holds(task["failed_when"], variables) is expected, stdout
+
+
+def test_verify_runtimes_resolve_libraries():
+    tasks = verify_tasks()
+    names = [task.get("name") for _, _, task in tasks]
+    module, arguments, task = verify_task_named(
+        "Check the runtimes resolve every shared library"
+    )
+    assert module == "ansible.builtin.command"
+    assert arguments["argv"] == ["/usr/bin/ldd", "{{ item }}"]
+    assert task["loop"] == [
+        "/opt/orca-worker/orca-{{ worker_host_orca_version }}/orca-ide",
+        "/opt/orca-worker/bin/node",
+        "/opt/orca-worker/bin/opencode",
+    ]
+    assert render_value(task["loop"]) == [
+        "/opt/orca-worker/orca-1.4.281/orca-ide",
+        "/opt/orca-worker/bin/node",
+        "/opt/orca-worker/bin/opencode",
+    ]
+    assert task.get("register") == "verify_ldd"
+    assert task["changed_when"] is False
+    libraries = names.index("Check the runtimes resolve every shared library")
+    assert libraries < names.index("Check the service has no capabilities or new privileges")
+    cases = [
+        ({"rc": 0, "stdout": "\tlibnspr4.so => not found"}, True),
+        ({"rc": 1, "stdout": "\tnot a dynamic executable"}, True),
+        ({"rc": 0, "stdout": "\tlibc.so.6 => /lib64/libc.so.6 (0x00007f)"}, False),
+    ]
+    for value, expected in cases:
+        assert holds(task["failed_when"], {"verify_ldd": value}) is expected, value
+
+
+def test_verify_loads_role_vars():
+    play = load_yaml(VERIFY_WORKER)[1]
+    assert play["vars_files"] == ["../roles/worker_host/vars/main.yml"]
+    path = VERIFY_WORKER.parent / play["vars_files"][0]
+    assert path.resolve() == VARS_FILE.resolve()
 
 
 def lan_probe_script():
@@ -1797,6 +2097,19 @@ def test_verify_targets_only_worker_host():
 
 
 # --- documentation ----------------------------------------------------------
+
+
+def test_docs_cover_electron_libraries_and_stay_up_checks():
+    section = docs_section()
+    for text in (
+        "GenericCloud",
+        "shared libraries",
+        "orca-ide",
+        "ELECTRON_RUN_AS_NODE",
+        "journalctl -u orca-worker",
+        "ldd",
+    ):
+        assert text in section, text
 
 
 def test_docs_cover_configure_and_live_check():

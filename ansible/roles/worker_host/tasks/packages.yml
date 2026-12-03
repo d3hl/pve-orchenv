@@ -13,6 +13,34 @@
       - util-linux
     state: present
 
+# orca-ide is an Electron binary; even run as Node (ELECTRON_RUN_AS_NODE=1) it links
+# Chromium's shared libraries, which the minimal AlmaLinux GenericCloud image does
+# not ship.
+- name: "Install the shared libraries Electron's orca-ide links"
+  ansible.builtin.dnf:
+    name:
+      - alsa-lib
+      - atk
+      - at-spi2-atk
+      - at-spi2-core
+      - cairo
+      - cups-libs
+      - gtk3
+      - libX11
+      - libxcb
+      - libXcomposite
+      - libXdamage
+      - libXext
+      - libXfixes
+      - libxkbcommon
+      - libXrandr
+      - mesa-libgbm
+      - nspr
+      - nss
+      - nss-util
+      - pango
+    state: present
+
 - name: Remove container runtimes and unattended upgrades
   ansible.builtin.dnf:
     name:

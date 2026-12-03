@@ -17,3 +17,33 @@
     name: orca-worker
     enabled: true
     state: started
+
+- name: Run any pending worker service restart
+  ansible.builtin.meta: flush_handlers
+
+- name: Give the worker service time to settle
+  ansible.builtin.pause:
+    seconds: 5
+
+- name: Read the worker service state
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/systemctl
+      - show
+      - orca-worker
+      - --property=ActiveState
+      - --property=SubState
+      - --property=MainPID
+      - --property=NRestarts
+  register: worker_host_service_state
+  changed_when: false
+
+- name: Check the worker service stays running
+  ansible.builtin.assert:
+    that:
+      - "'ActiveState=active' in worker_host_service_state.stdout_lines"
+      - "'SubState=running' in worker_host_service_state.stdout_lines"
+      - "'NRestarts=0' in worker_host_service_state.stdout_lines"
+      - "worker_host_service_state.stdout_lines | select('match', '^MainPID=[1-9][0-9]*$') | list | length == 1"
+    fail_msg: "orca-worker did not stay running after start; read journalctl -u orca-worker"
+    quiet: true
