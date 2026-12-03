@@ -329,6 +329,15 @@ the two keys with root ownership. Runtimes are unpacked root-owned under
 `/opt/orca-worker`; no runtime path is owned or writable by `worker`. The distribution
 `python3` is Python 3.12 and provides venv.
 
+The role also links `/opt/orca-worker/bin/opencode2` to the pinned OpenCode binary, the
+command Orca's `opencode2` agent starts, and installs two root-owned `0644` configuration
+files inside worker-owned `0700` directories. `/var/lib/orca-worker/config/opencode/opencode.json`
+pins the model `openrouter/deepseek/deepseek-v4.1-flash-1017` and holds no credentials.
+`/var/lib/orca-worker/config/git/config` sets the commit identity
+`contract-master DeepSeek worker <d3-worker@d3hl.invalid>` and adds no credential helper.
+The owner enters a capped OpenRouter key at activation, outside the role; the key never
+goes into this repository, the role or its templates.
+
 ### Service
 
 `orca-worker.service` runs as `worker:worker` with all settings in the unit file. It
@@ -400,7 +409,8 @@ Do not disable host-key checking.
 
 Run the live check from the repository root after configure and after every deliberate
 update. It rejects capabilities, system or context writes, LAN reachability, wrong resource
-limits, a non-loopback listener, enabled IPv6 and a failed reboot:
+limits, a non-loopback listener, enabled IPv6 and a failed reboot, and it checks that the
+worker runs OpenCode 2.1.4, reads the pinned model and reports the worker git identity:
 
 ```sh
 ANSIBLE_CONFIG=ansible/ansible.cfg \

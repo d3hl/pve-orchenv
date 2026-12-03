@@ -156,3 +156,13 @@
     follow: false
     owner: root
     group: root
+
+- name: Link opencode2 to the pinned OpenCode
+  ansible.builtin.file:
+    src: /opt/orca-worker/opencode-{{ worker_host_opencode_version }}/opencode
+    dest: /opt/orca-worker/bin/opencode2
+    state: link
+    force: true
+    follow: false
+    owner: root
+    group: root

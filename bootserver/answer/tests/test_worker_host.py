@@ -7,6 +7,7 @@ loaded as YAML, and every fixed setting is checked against the rendered text.
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import socket
 import subprocess
@@ -809,6 +810,9 @@ EXPECTED_PATHS = {
     "/var/lib/orca-worker/orca-serve": ("worker", "worker", "0700"),
     "/var/lib/orca-worker/config": ("worker", "worker", "0700"),
     "/var/lib/orca-worker/config/git": ("worker", "worker", "0700"),
+    "/var/lib/orca-worker/config/git/config": ("root", "root", "0644"),
+    "/var/lib/orca-worker/config/opencode": ("worker", "worker", "0700"),
+    "/var/lib/orca-worker/config/opencode/opencode.json": ("root", "root", "0644"),
     "/var/lib/orca-worker/data": ("worker", "worker", "0700"),
     "/var/lib/orca-worker/cache": ("worker", "worker", "0700"),
     "/var/lib/orca-worker/state": ("worker", "worker", "0700"),
@@ -830,6 +834,7 @@ EXPECTED_PATHS = {
     "/opt/orca-worker/bin/npm": ("root", "root", None),
     "/opt/orca-worker/bin/npx": ("root", "root", None),
     "/opt/orca-worker/bin/opencode": ("root", "root", None),
+    "/opt/orca-worker/bin/opencode2": ("root", "root", None),
     "/etc/systemd/system/orca-worker.service": ("root", "root", "0644"),
 }
 
@@ -908,10 +913,115 @@ def test_link_tasks_never_set_a_mode():
         and isinstance(arguments, dict)
         and arguments.get("state") == "link"
     ]
-    assert len(links) == 4
+    assert len(links) == 5
     for path, arguments, task in links:
         assert "mode" not in arguments, (path, task.get("name"))
         assert arguments.get("follow") is False, (path, task.get("name"))
+
+
+def test_opencode2_links_the_pinned_opencode_binary():
+    opencode = [
+        (path, arguments, task)
+        for path, module, arguments, task in role_tasks()
+        if module == "ansible.builtin.file"
+        and isinstance(arguments, dict)
+        and arguments.get("dest") == "/opt/orca-worker/bin/opencode"
+    ]
+    assert len(opencode) == 1
+    links = [
+        (path, arguments, task)
+        for path, module, arguments, task in role_tasks()
+        if module == "ansible.builtin.file"
+        and isinstance(arguments, dict)
+        and arguments.get("dest") == "/opt/orca-worker/bin/opencode2"
+    ]
+    assert len(links) == 1
+    _, arguments, _ = links[0]
+    assert arguments["state"] == "link"
+    assert arguments["src"] == opencode[0][1]["src"]
+    assert arguments["force"] is True
+    assert arguments["follow"] is False
+    assert arguments["owner"] == "root" and arguments["group"] == "root"
+    assert "mode" not in arguments
+    tasks = list(role_tasks())
+    restrict = next(
+        index for index, (_, _, _, task) in enumerate(tasks)
+        if task.get("name") == "Restrict the OpenCode runtime tree to the owner"
+    )
+    link = next(
+        index for index, (_, _, _, task) in enumerate(tasks)
+        if task.get("name") == "Link opencode2 to the pinned OpenCode"
+    )
+    assert link > restrict
+
+
+def test_opencode_config_pins_the_model():
+    rendered = render("worker-opencode.json.j2")
+    assert json.loads(rendered) == {
+        "$schema": "https://opencode.ai/config.json",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    }
+    lowered = rendered.lower()
+    for word in ("key", "token", "secret", "password"):
+        assert word not in lowered, word
+
+
+def test_worker_git_identity():
+    text = render("worker-gitconfig.j2")
+    lines = [
+        line for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    headers = [line.strip() for line in lines if line.strip().startswith("[")]
+    assert headers == ["[user]"]
+    body = "\n".join(lines)
+    name = re.search(r"(?m)^\s*name\s*=\s*(.+?)\s*$", body)
+    email = re.search(r"(?m)^\s*email\s*=\s*(.+?)\s*$", body)
+    assert name is not None and name.group(1) == "contract-master DeepSeek worker"
+    assert email is not None and email.group(1) == "d3-worker@d3hl.invalid"
+    # Check the configuration body, not the explanatory comment: no credential helper.
+    lowered = body.lower()
+    assert "credential" not in lowered
+    assert "helper" not in lowered
+
+
+def test_runtime_config_tasks_are_declarative():
+    tasks = list(role_tasks())
+    private_directories = next(
+        index for index, (_, _, _, task) in enumerate(tasks)
+        if task.get("name") == "Create the private worker directories"
+    )
+    expected = {
+        "/var/lib/orca-worker/config/opencode/opencode.json": "worker-opencode.json.j2",
+        "/var/lib/orca-worker/config/git/config": "worker-gitconfig.j2",
+    }
+    for dest, src in expected.items():
+        matches = [
+            (path, module, arguments, task)
+            for path, module, arguments, task in tasks
+            if module in (
+                "ansible.builtin.template",
+                "ansible.builtin.file",
+                "ansible.builtin.get_url",
+            )
+            and isinstance(arguments, dict)
+            and arguments.get("dest", arguments.get("path")) == dest
+        ]
+        assert len(matches) == 1, dest
+        path, module, arguments, task = matches[0]
+        assert module == "ansible.builtin.template", dest
+        assert arguments["src"] == src, dest
+        assert arguments["owner"] == "root" and arguments["group"] == "root"
+        assert arguments["mode"] == "0644", dest
+        assert "force" not in arguments, dest
+        assert "notify" not in task, dest
+        assert tasks.index((path, module, arguments, task)) > private_directories, dest
+    for _, module, arguments, task in tasks:
+        if module not in ("ansible.builtin.command", "ansible.builtin.shell"):
+            continue
+        text = f"{task.get('name')} {arguments}"
+        for needle in ("opencode.json", "opencode2", "user.email"):
+            assert needle not in text, (task.get("name"), needle)
 
 
 def test_runtime_trees_drop_group_and_other_write():
@@ -1169,6 +1279,9 @@ VERIFY_CHECKS = [
     "Check IPv6 is disabled",
     "Check SELinux is enforcing",
     "Check runtime files are not group- or other-writable",
+    "Check the worker runs the pinned OpenCode",
+    "Check the worker reads the pinned OpenCode model",
+    "Check the worker git identity",
     "Reboot the worker host",
     "Check the firewall and service after reboot",
 ]
@@ -1502,6 +1615,92 @@ def test_verify_runtime_files_are_not_group_or_other_writable():
     ) is True
 
 
+def test_verify_runtime_config_checks():
+    sections = unit_sections(render("orca-worker.service.j2"))
+    environment = unit_values(sections, "Service", "Environment")
+    keys = (
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "GIT_CONFIG_GLOBAL",
+        "PATH",
+    )
+    assignments = []
+    for key in keys:
+        matches = [value for value in environment if value.startswith(key + "=")]
+        assert len(matches) == 1, key
+        assignments.append(matches[0])
+    prefix = [
+        "/usr/bin/nsenter",
+        "--target",
+        "{{ verify_identity.stdout_lines[0] | trim }}",
+        "--mount",
+        "--setuid",
+        "{{ verify_identity.stdout_lines[1] | trim }}",
+        "--setgid",
+        "{{ verify_identity.stdout_lines[2] | trim }}",
+    ]
+
+    def argv_and_task(name, register):
+        module, arguments, task = verify_task_named(name)
+        assert module == "ansible.builtin.command"
+        assert task["changed_when"] is False
+        assert task.get("register") == register
+        return arguments["argv"], task
+
+    opencode, _ = argv_and_task(
+        "Check the worker runs the pinned OpenCode", "verify_opencode2"
+    )
+    assert opencode[:8] == prefix
+    assert opencode[8:10] == ["/usr/bin/env", "-i"]
+    assert opencode[10:17] == assignments
+    assert opencode[17:] == ["opencode2", "--version"]
+
+    git, _ = argv_and_task("Check the worker git identity", "verify_git_identity")
+    assert git[:8] == prefix
+    assert git[8:10] == ["/usr/bin/env", "-i"]
+    assert git[10:17] == assignments
+    assert git[17:] == ["/usr/bin/git", "config", "--global", "user.email"]
+
+    model, _ = argv_and_task(
+        "Check the worker reads the pinned OpenCode model", "verify_opencode_model"
+    )
+    assert model[:8] == prefix
+    assert model[8:11] == ["/usr/bin/python3", "-I", "-c"]
+    assert len(model) == 13
+    script = model[11]
+    assert "{{" not in script and "{%" not in script
+    assert "json.load(open(sys.argv[1]))['model']" in script
+    assert "print(" in script
+    assert model[12] == "/var/lib/orca-worker/config/opencode/opencode.json"
+
+    cases = {
+        "Check the worker runs the pinned OpenCode": [
+            ("verify_opencode2", {"rc": 0, "stdout": "2.1.4"}, False),
+            ("verify_opencode2", {"rc": 0, "stdout": "2.1.3"}, True),
+            ("verify_opencode2", {"rc": 127, "stdout": ""}, True),
+        ],
+        "Check the worker reads the pinned OpenCode model": [
+            ("verify_opencode_model",
+             {"rc": 0, "stdout": "openrouter/deepseek/deepseek-v4.1-flash-1017\n"},
+             False),
+            ("verify_opencode_model", {"rc": 0, "stdout": "openrouter/other"}, True),
+            ("verify_opencode_model", {"rc": 1, "stdout": ""}, True),
+        ],
+        "Check the worker git identity": [
+            ("verify_git_identity", {"rc": 0, "stdout": "d3-worker@d3hl.invalid\n"}, False),
+            ("verify_git_identity", {"rc": 0, "stdout": "someone@example.test"}, True),
+            ("verify_git_identity", {"rc": 1, "stdout": ""}, True),
+        ],
+    }
+    for name, checks in cases.items():
+        _, _, task = verify_task_named(name)
+        for register, value, expected in checks:
+            assert holds(task["failed_when"], {register: value}) is expected, (name, value)
+
+
 def test_verify_has_every_check_in_order():
     names = [task.get("name") for _, _, task in verify_tasks()]
     positions = [names.index(name) for name in VERIFY_CHECKS]
@@ -1524,6 +1723,9 @@ def test_verify_checks_run_inside_the_service():
         "Check the worker cannot write system paths",
         "Check the worker cannot write the context directory",
         "Check the worker can write its state directory",
+        "Check the worker runs the pinned OpenCode",
+        "Check the worker reads the pinned OpenCode model",
+        "Check the worker git identity",
     }
     lan_checks = {"Check the worker cannot reach the LAN"}
     for module, arguments, task in verify_tasks():
@@ -1564,6 +1766,20 @@ def test_docs_cover_configure_and_live_check():
     assert "WORKER_NTP_IPV4=192.0.2.123" in section
     assert "WORKER_SITE_PREFIXES=203.0.113.0/24" in section
     assert "WORKER_NAMESERVER" in section
+
+
+def test_docs_cover_worker_runtime_config():
+    section = docs_section()
+    for text in (
+        "/opt/orca-worker/bin/opencode2",
+        "/var/lib/orca-worker/config/opencode/opencode.json",
+        "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        "/var/lib/orca-worker/config/git/config",
+        "d3-worker@d3hl.invalid",
+        "OpenRouter key",
+    ):
+        assert text in section, text
+    assert not re.search(r"OpenRouter key[^.]*(in|from) the role", section)
 
 
 def test_docs_do_not_claim_selinux_confinement():

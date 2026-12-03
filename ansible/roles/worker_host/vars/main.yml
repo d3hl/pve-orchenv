@@ -3,6 +3,9 @@
 worker_host_opencode_version: "2.1.4"
 worker_host_orca_version: "1.4.281"
 worker_host_port: 6792
+worker_host_opencode_model: "openrouter/deepseek/deepseek-v4.1-flash-1017"
+worker_host_git_name: "contract-master DeepSeek worker"
+worker_host_git_email: "d3-worker@d3hl.invalid"
 # One IPv4 host address, no prefix and no surrounding text.
 worker_host_ipv4_pattern: >-
   ^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$
