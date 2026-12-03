@@ -347,6 +347,13 @@ documented Orca server entry point listens on `127.0.0.1:6792`; `verify_worker.y
 that listener rather than assuming it. `MemoryDenyWriteExecute` is deliberately off
 because Node needs a JIT.
 
+The minimal AlmaLinux GenericCloud image ships none of Electron's shared libraries.
+`orca-ide` (Orca 1.4.281) is an Electron binary and links them even when it runs as Node
+(`ELECTRON_RUN_AS_NODE=1`), so the role installs them: `nspr`, `nss`, `gtk3` and the rest
+of its package list. Configure waits a few seconds after any pending service restart, then
+fails unless `orca-worker` is active, running, has a main PID and has not restarted; the
+message tells the operator to read `journalctl -u orca-worker`.
+
 ### Firewall
 
 One `nftables` table, `inet worker_host`, is loaded atomically. All three chains default to
@@ -408,7 +415,9 @@ Do not disable host-key checking.
 ### Live check and updates
 
 Run the live check from the repository root after configure and after every deliberate
-update. It rejects capabilities, system or context writes, LAN reachability, wrong resource
+update. It first fails when the service is not running with a main PID, and when `ldd`
+reports a missing library for `orca-ide`, `node` or `opencode`. It rejects capabilities,
+system or context writes, LAN reachability, wrong resource
 limits, a non-loopback listener, enabled IPv6 and a failed reboot, and it checks that the
 worker runs OpenCode 2.1.4, reads the pinned model and reports the worker git identity:
 
