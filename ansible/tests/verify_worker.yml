@@ -348,6 +348,87 @@
       changed_when: false
       failed_when: verify_runtime_modes.stdout != ""
 
+    - name: Check the worker runs the pinned OpenCode
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/env
+          - -i
+          - HOME=/var/lib/orca-worker
+          - XDG_CONFIG_HOME=/var/lib/orca-worker/config
+          - XDG_DATA_HOME=/var/lib/orca-worker/data
+          - XDG_CACHE_HOME=/var/lib/orca-worker/cache
+          - XDG_STATE_HOME=/var/lib/orca-worker/state
+          - GIT_CONFIG_GLOBAL=/var/lib/orca-worker/config/git/config
+          - PATH=/opt/orca-worker/bin:/usr/bin
+          - opencode2
+          - --version
+      register: verify_opencode2
+      changed_when: false
+      failed_when: verify_opencode2.rc != 0 or '2.1.4' not in verify_opencode2.stdout
+
+    - name: Check the worker reads the pinned OpenCode model
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import json
+            import sys
+            print(json.load(open(sys.argv[1]))['model'])
+          - /var/lib/orca-worker/config/opencode/opencode.json
+      register: verify_opencode_model
+      changed_when: false
+      failed_when: >-
+        verify_opencode_model.rc != 0
+        or verify_opencode_model.stdout | trim != 'openrouter/deepseek/deepseek-v4.1-flash-1017'
+
+    - name: Check the worker git identity
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/env
+          - -i
+          - HOME=/var/lib/orca-worker
+          - XDG_CONFIG_HOME=/var/lib/orca-worker/config
+          - XDG_DATA_HOME=/var/lib/orca-worker/data
+          - XDG_CACHE_HOME=/var/lib/orca-worker/cache
+          - XDG_STATE_HOME=/var/lib/orca-worker/state
+          - GIT_CONFIG_GLOBAL=/var/lib/orca-worker/config/git/config
+          - PATH=/opt/orca-worker/bin:/usr/bin
+          - /usr/bin/git
+          - config
+          - --global
+          - user.email
+      register: verify_git_identity
+      changed_when: false
+      failed_when: >-
+        verify_git_identity.rc != 0
+        or verify_git_identity.stdout | trim != 'd3-worker@d3hl.invalid'
+
     - name: Reboot the worker host
       ansible.builtin.reboot:
         reboot_timeout: 600

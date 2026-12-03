@@ -29,6 +29,7 @@
     - /var/lib/orca-worker/orca-serve
     - /var/lib/orca-worker/config
     - /var/lib/orca-worker/config/git
+    - /var/lib/orca-worker/config/opencode
     - /var/lib/orca-worker/data
     - /var/lib/orca-worker/cache
     - /var/lib/orca-worker/state
@@ -79,6 +80,22 @@
   ansible.builtin.template:
     src: courier-gitconfig.j2
     dest: /home/courier/.gitconfig
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the worker OpenCode configuration
+  ansible.builtin.template:
+    src: worker-opencode.json.j2
+    dest: /var/lib/orca-worker/config/opencode/opencode.json
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the worker git identity
+  ansible.builtin.template:
+    src: worker-gitconfig.j2
+    dest: /var/lib/orca-worker/config/git/config
     owner: root
     group: root
     mode: "0644"
