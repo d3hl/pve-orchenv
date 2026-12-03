@@ -671,6 +671,37 @@ def test_admin_is_checked_not_created():
     assert "admin" in text and "wheel" in text
 
 
+def admin_wheel_assertion():
+    for assertion in asserts_of(TASKS / "accounts.yml"):
+        if assertion.get("fail_msg") == "cloud-init must have created admin as a wheel member":
+            return assertion
+    pytest.fail("no admin wheel membership assertion in accounts.yml")
+
+
+@pytest.mark.parametrize(
+    ("members", "admin_passwd", "expected"),
+    [
+        ("admin", True, True),
+        ("admin,ops", True, True),
+        ("ops,admin", True, True),
+        ("ops", True, False),
+        ("", True, False),
+        ("administrator", True, False),
+        ("admin", False, False),
+    ],
+)
+def test_admin_wheel_membership_is_exact(members, admin_passwd, expected):
+    assertion = admin_wheel_assertion()
+    passwd = {"admin": ["x", "1000", "1000", "Admin", "/home/admin", "/bin/bash"]} if admin_passwd else {}
+    variables = {
+        "ansible_facts": {
+            "getent_passwd": passwd,
+            "getent_group": {"wheel": ["x", "10", members]},
+        }
+    }
+    assert holds(assertion["that"], variables) is expected
+
+
 def test_no_sudo_or_docker_for_worker_or_courier():
     for _, module, arguments, _ in role_tasks():
         if not isinstance(arguments, dict):
