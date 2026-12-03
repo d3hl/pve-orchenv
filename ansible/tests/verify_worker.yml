@@ -72,7 +72,7 @@
         - /etc
         - /usr/local
         - /opt/orca-worker
-        - /var/tmp
+        - /usr
       register: verify_system_write
       changed_when: false
       failed_when: verify_system_write.rc == 0
@@ -120,6 +120,24 @@
         path: /var/lib/orca-worker/.verify-worker-write
         state: absent
 
+    - name: Choose a unique private temporary file probe
+      ansible.builtin.set_fact:
+        verify_worker_temp_probe: "/tmp/.verify-worker-private-{{ 100000000 | random }}"
+
+    - name: Check the worker temporary files are private
+      ansible.builtin.shell: |
+        set -euo pipefail
+        nsenter --target "{{ verify_identity.stdout_lines[0] | trim }}" --mount \
+          --setuid "{{ verify_identity.stdout_lines[1] | trim }}" \
+          --setgid "{{ verify_identity.stdout_lines[2] | trim }}" \
+          /usr/bin/touch "{{ verify_worker_temp_probe }}"
+        test ! -e "{{ verify_worker_temp_probe }}"
+        nsenter --target "{{ verify_identity.stdout_lines[0] | trim }}" --mount \
+          --setuid "{{ verify_identity.stdout_lines[1] | trim }}" \
+          --setgid "{{ verify_identity.stdout_lines[2] | trim }}" \
+          /usr/bin/rm -f "{{ verify_worker_temp_probe }}"
+      changed_when: false
+
     - name: Check the worker cannot reach the LAN
       ansible.builtin.command:
         argv:
@@ -132,21 +150,30 @@
           - --setgid
           - "{{ verify_identity.stdout_lines[2] | trim }}"
           - /usr/bin/timeout
-          - "5"
-          - /usr/bin/curl
-          - --silent
-          - --show-error
-          - --output
-          - /dev/null
-          - --connect-timeout
-          - "5"
-          - "http://{{ item[0] }}:{{ item[1] }}/"
+          - "15"
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import socket
+            import sys
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(5)
+            try:
+                sock.connect((sys.argv[1], int(sys.argv[2])))
+            except socket.timeout:
+                sys.exit(10)
+            except ConnectionRefusedError:
+                sys.exit(11)
+            sys.exit(0)
+          - "{{ item[0] }}"
+          - "{{ item[1] }}"
       loop: >-
         {{ [verify_worker_gateway, '10.0.0.1', '172.16.0.1', '192.168.0.1', '100.64.0.1', '169.254.169.254']
         | product([80, 443]) | list }}
       register: verify_lan
       changed_when: false
-      failed_when: verify_lan.rc == 0
+      failed_when: verify_lan.rc not in [10, 11]
 
     - name: Check the worker can reach public HTTPS
       ansible.builtin.command:
@@ -221,6 +248,14 @@
       changed_when: false
       failed_when: verify_ipv6.stdout_lines | map('trim') | list != ['1', '1']
 
+    - name: Check SELinux is enforcing
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/getenforce
+      register: verify_selinux
+      changed_when: false
+      failed_when: verify_selinux.stdout | trim != 'Enforcing'
+
     - name: Reboot the worker host
       ansible.builtin.reboot:
         reboot_timeout: 600
@@ -235,4 +270,5 @@
         ss -H -ltnp | grep ':6792 ' | grep -q '127.0.0.1:6792'
         test "$(sysctl -n net.ipv6.conf.all.disable_ipv6)" = "1"
         test "$(sysctl -n net.ipv6.conf.default.disable_ipv6)" = "1"
+        test "$(/usr/bin/getenforce)" = "Enforcing"
       changed_when: false

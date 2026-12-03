@@ -362,22 +362,38 @@ The courier fetches by full object ID, never a branch name, and never runs repos
 commands on the worker:
 
 ```sh
-git fetch courier@192.0.2.20:/var/lib/orca-worker/worktrees/<repo>/<name> <full 40-character commit SHA>
+git fetch courier@orca-worker-host:/var/lib/orca-worker/worktrees/<repo>/<name> <full 40-character commit SHA>
 git cat-file -e <full 40-character commit SHA>^{commit}
 ```
 
 Pin the worker host key before fetching. Read the ED25519 fingerprint from the VM console,
-scan the key, confirm the scan prints that same console fingerprint, and store it in
-`known_hosts` under a stable `HostKeyAlias`:
+then scan the key exactly once into a file, fingerprint that same file, and install that
+same file's key under a stable alias:
 
 ```sh
-ssh-keyscan -t ed25519 192.0.2.20 | ssh-keygen -lf -   # must match the console fingerprint
-ssh-keyscan -t ed25519 192.0.2.20 | sed 's/^192[.]0[.]2[.]20/orca-worker-host/' >> ~/.ssh/known_hosts
-ssh -o HostKeyAlias=orca-worker-host admin@192.0.2.20
+ssh-keyscan -t ed25519 192.0.2.20 > worker-hostkey.scan
+ssh-keygen -lf worker-hostkey.scan    # must match the console fingerprint
+sed 's/^192[.]0[.]2[.]20/orca-worker-host/' worker-hostkey.scan >> ~/.ssh/known_hosts
 ```
 
-After a rebuild the key changes: remove the old pins with `ssh-keygen -R orca-worker-host`
-(and the address form), then read the new fingerprint from the console and pin it again.
+Add the alias to `~/.ssh/config` so every documented connection uses the pinned key with
+strict checking:
+
+```
+Host orca-worker-host
+  HostName 192.0.2.20
+  HostKeyAlias orca-worker-host
+  StrictHostKeyChecking yes
+```
+
+Use the alias for administration as well as the fetch:
+
+```sh
+ssh admin@orca-worker-host
+```
+
+After a rebuild the key changes: remove the old pin with `ssh-keygen -R orca-worker-host`,
+read the new fingerprint from the console, and repeat the same single-scan procedure.
 Do not disable host-key checking.
 
 ### Live check and updates

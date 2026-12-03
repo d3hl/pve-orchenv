@@ -1,6 +1,14 @@
 ---
 # Fixed validation, run before any change. Missing or malformed operator values stop the
 # run; no value here can widen a firewall rule.
+- name: Require enforcing SELinux
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.selinux.status == 'enabled'
+      - ansible_facts.selinux.mode == 'enforcing'
+    fail_msg: the worker host must run SELinux in enforcing mode; refusing to continue
+    quiet: true
+
 - name: Validate the coordinator, resolver and NTP addresses
   ansible.builtin.assert:
     that:

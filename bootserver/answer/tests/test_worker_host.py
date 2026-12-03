@@ -46,6 +46,7 @@ class _Missing:
 MISSING = _Missing()
 
 FICTIONAL = {
+    "ansible_facts": {"selinux": {"status": "enabled", "mode": "enforcing"}},
     "worker_host_coordinator_ipv4": "192.0.2.10",
     "worker_host_dns_ipv4": "192.0.2.53",
     "worker_host_ntp_ipv4": "192.0.2.123",
@@ -226,27 +227,57 @@ def validate_allows(variables):
 
 
 def nft_chains(text):
-    chains, policies, current = {}, {}, None
+    """Return (rules, policies, definitions) for every nftables chain."""
+    chains, policies, definitions, table, current = {}, {}, {}, None, None
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
+            continue
+        table_match = re.match(r"^table (\w+) (\w+) \{", line)
+        if table_match:
+            table = f"table {table_match.group(1)} {table_match.group(2)}"
             continue
         match = re.match(r"^chain (\w+) \{", line)
         if match:
             current = match.group(1)
             chains[current] = []
+            definitions[current] = {"table": table}
             continue
         if current is not None:
             if line == "}":
                 current = None
                 continue
-            if line.startswith("type "):
-                policy = re.search(r"policy (\w+)", line)
-                if policy:
-                    policies[current] = policy.group(1)
+            definition = re.match(
+                r"^type (\w+) hook (\w+) priority (\w+); policy (\w+);$", line
+            )
+            if definition:
+                definitions[current].update(
+                    type=definition.group(1),
+                    hook=definition.group(2),
+                    priority=definition.group(3),
+                    policy=definition.group(4),
+                )
+                policies[current] = definition.group(4)
                 continue
             chains[current].append(line)
-    return chains, policies
+    return chains, policies, definitions
+
+
+def nft_problems(text):
+    """Return the chains whose complete definition differs from the fixed one."""
+    _, _, definitions = nft_chains(text)
+    problems = []
+    for chain in ("input", "forward", "output"):
+        expected = {
+            "table": "table inet worker_host",
+            "type": "filter",
+            "hook": chain,
+            "priority": "filter",
+            "policy": "drop",
+        }
+        if definitions.get(chain) != expected:
+            problems.append(chain)
+    return problems
 
 
 def blocked_elements(text):
@@ -336,6 +367,37 @@ def test_validate_accepts_fictional_values():
     assert validate_allows(FICTIONAL) is True
 
 
+def test_selinux_guard_runs_before_any_change():
+    tasks = list(tasks_of(TASKS / "validate.yml"))
+    first = tasks[0]
+    assert first[0] == "ansible.builtin.assert"
+    assert first[2]["name"] == "Require enforcing SELinux"
+    conditions = first[1]["that"]
+    assert "ansible_facts.selinux.status == 'enabled'" in conditions
+    assert "ansible_facts.selinux.mode == 'enforcing'" in conditions
+
+
+@pytest.mark.parametrize("status,mode,allowed", [
+    ("enabled", "enforcing", True),
+    ("enabled", "permissive", False),
+    ("disabled", "enforcing", False),
+    ("enabled", None, False),
+    (None, None, False),
+])
+def test_selinux_must_be_enabled_and_enforcing(status, mode, allowed):
+    variables = dict(FICTIONAL)
+    if status is None and mode is None:
+        variables["ansible_facts"] = MISSING
+    else:
+        selinux = {}
+        if status is not None:
+            selinux["status"] = status
+        if mode is not None:
+            selinux["mode"] = mode
+        variables["ansible_facts"] = {"selinux": selinux}
+    assert validate_allows(variables) is allowed
+
+
 @pytest.mark.parametrize("variable", [
     "worker_host_coordinator_ipv4",
     "worker_host_dns_ipv4",
@@ -396,7 +458,7 @@ def test_bad_artifact_is_refused(variable, value):
 
 
 def test_input_rules_in_order():
-    chains, _ = nft_chains(render("nftables.conf.j2"))
+    chains, _, _ = nft_chains(render("nftables.conf.j2"))
     assert chains["input"] == [
         'iif "lo" accept',
         "meta nfproto ipv6 drop",
@@ -406,7 +468,7 @@ def test_input_rules_in_order():
 
 
 def test_output_rules_in_order():
-    chains, _ = nft_chains(render("nftables.conf.j2"))
+    chains, _, _ = nft_chains(render("nftables.conf.j2"))
     assert chains["output"] == [
         'oif "lo" accept',
         "meta nfproto ipv6 drop",
@@ -420,21 +482,42 @@ def test_output_rules_in_order():
 
 
 def test_forward_drops_everything():
-    chains, policies = nft_chains(render("nftables.conf.j2"))
+    chains, policies, _ = nft_chains(render("nftables.conf.j2"))
     assert chains["forward"] == []
     assert policies["forward"] == "drop"
 
 
 @pytest.mark.parametrize("chain", ["input", "forward", "output"])
 def test_every_chain_policy_is_drop(chain):
-    _, policies = nft_chains(render("nftables.conf.j2"))
+    _, policies, _ = nft_chains(render("nftables.conf.j2"))
     assert policies[chain] == "drop"
+
+
+def test_every_chain_definition_matches():
+    assert nft_problems(render("nftables.conf.j2")) == []
+
+
+@pytest.mark.parametrize("old,new", [
+    (
+        "type filter hook output priority filter; policy drop;",
+        "type filter hook input priority filter; policy drop;",
+    ),
+    (
+        "type filter hook output priority filter; policy drop;",
+        "type filter hook output priority filter; policy accept;",
+    ),
+])
+def test_altered_nft_chain_is_rejected(old, new):
+    text = render("nftables.conf.j2")
+    assert old in text
+    altered = text.replace(old, new, 1)
+    assert nft_problems(altered)
 
 
 @pytest.mark.parametrize("range_", FIXED_RANGES)
 def test_each_blocked_range_is_dropped(range_):
     text = render("nftables.conf.j2")
-    chains, _ = nft_chains(text)
+    chains, _, _ = nft_chains(text)
     assert range_ in blocked_elements(text)
     assert chains["output"].index("ip daddr @blocked_ipv4 drop") < chains["output"].index(
         "tcp dport { 80, 443 } accept"
@@ -454,7 +537,7 @@ def test_no_site_prefixes_keeps_fixed_ranges():
 
 
 def test_ipv6_is_dropped_after_loopback():
-    chains, _ = nft_chains(render("nftables.conf.j2"))
+    chains, _, _ = nft_chains(render("nftables.conf.j2"))
     assert chains["input"][:2] == ['iif "lo" accept', "meta nfproto ipv6 drop"]
     assert chains["output"][:2] == ['oif "lo" accept', "meta nfproto ipv6 drop"]
 
@@ -466,7 +549,7 @@ def test_ipv6_sysctl_disabled():
 
 
 def test_ssh_only_from_coordinator():
-    chains, _ = nft_chains(render("nftables.conf.j2"))
+    chains, _, _ = nft_chains(render("nftables.conf.j2"))
     ssh_rules = [rule for rule in chains["input"] if "tcp dport 22" in rule]
     assert ssh_rules == ["ip saddr 192.0.2.10 tcp dport 22 ct state new accept"]
     allowed = [rule for rule in chains["input"] if rule.endswith("accept")]
@@ -476,7 +559,7 @@ def test_ssh_only_from_coordinator():
 
 
 def test_dns_and_ntp_only_to_named_servers():
-    chains, _ = nft_chains(render("nftables.conf.j2"))
+    chains, _, _ = nft_chains(render("nftables.conf.j2"))
     output = chains["output"]
     assert [rule for rule in output if "dport 53" in rule] == [
         "ip daddr 192.0.2.53 udp dport 53 accept",
@@ -488,7 +571,7 @@ def test_dns_and_ntp_only_to_named_servers():
 
 
 def test_web_allowed_only_after_blocked_ranges():
-    chains, _ = nft_chains(render("nftables.conf.j2"))
+    chains, _, _ = nft_chains(render("nftables.conf.j2"))
     output = chains["output"]
     web = [index for index, rule in enumerate(output) if "dport { 80, 443 }" in rule]
     assert web == [len(output) - 1]
@@ -802,12 +885,31 @@ def test_chrony_uses_only_named_server():
 # --- service, handlers and order --------------------------------------------
 
 
-def test_service_hardening_settings():
-    sections = unit_sections(render("orca-worker.service.j2"))
-    service = sections["Service"]
+def hardening_problems(text):
+    """Return the hardening settings whose complete value list is not the fixed one."""
+    sections = unit_sections(text)
+    problems = []
     for setting in HARDENING:
         key, value = setting.split("=", 1)
-        assert [item for item in service if item == (key, value)] == [(key, value)]
+        if unit_values(sections, "Service", key) != [value]:
+            problems.append(setting)
+    return problems
+
+
+def test_service_hardening_settings():
+    assert hardening_problems(render("orca-worker.service.j2")) == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("NoNewPrivileges=yes", "NoNewPrivileges=no\nNoNewPrivileges=yes"),
+    ("CapabilityBoundingSet=\n", "CapabilityBoundingSet=CAP_SYS_ADMIN\n"),
+    ("AmbientCapabilities=\n", "AmbientCapabilities=CAP_SYS_ADMIN\n"),
+])
+def test_altered_hardening_unit_is_rejected(old, new):
+    text = render("orca-worker.service.j2")
+    assert old in text
+    altered = text.replace(old, new, 1)
+    assert hardening_problems(altered)
 
 
 def test_service_runs_as_worker():
@@ -957,12 +1059,14 @@ VERIFY_CHECKS = [
     "Check the worker cannot write system paths",
     "Check the worker cannot write the context directory",
     "Check the worker can write its state directory",
+    "Check the worker temporary files are private",
     "Check the worker cannot reach the LAN",
     "Check the worker can reach public HTTPS",
     "Check the worker has no sudo or Docker",
     "Check the service resource limits",
     "Check the service listens on loopback only",
     "Check IPv6 is disabled",
+    "Check SELinux is enforcing",
     "Reboot the worker host",
     "Check the firewall and service after reboot",
 ]
@@ -975,6 +1079,94 @@ def verify_tasks():
             if key in play:
                 tasks.extend(_flatten(play[key]))
     return list(tasks)
+
+
+def verify_task_named(name):
+    for module, arguments, task in verify_tasks():
+        if task.get("name") == name:
+            return module, arguments, task
+    pytest.fail(f"no verify task named {name!r}")
+
+
+def test_verify_system_write_probe_skips_private_tmp():
+    _, _, task = verify_task_named("Check the worker cannot write system paths")
+    assert task["loop"] == ["/etc", "/usr/local", "/opt/orca-worker", "/usr"]
+    assert "/var/tmp" not in task["loop"]
+
+
+def test_verify_private_tmp_probe_is_created_in_the_namespace_only():
+    tasks = verify_tasks()
+    facts = [arguments for module, arguments, task in tasks
+             if module == "ansible.builtin.set_fact"
+             and "verify_worker_temp_probe" in arguments]
+    assert len(facts) == 1
+    probe = facts[0]["verify_worker_temp_probe"]
+    assert probe.startswith("/tmp/.verify-worker-private-")
+    assert "random" in probe
+    module, arguments, task = verify_task_named(
+        "Check the worker temporary files are private"
+    )
+    assert module == "ansible.builtin.shell"
+    for token in ("nsenter", "--target", "--mount", "--setuid", "--setgid",
+                  "/usr/bin/touch", "/usr/bin/rm -f", "test ! -e"):
+        assert token in arguments, token
+    assert arguments.count("{{ verify_worker_temp_probe }}") == 3
+    assert task["changed_when"] is False
+
+
+def test_verify_lan_probe_denies_only_timeout_or_refusal():
+    _, _, task = verify_task_named("Check the worker cannot reach the LAN")
+    expression = task["failed_when"]
+    cases = {0: True, 1: True, 10: False, 11: False, 124: True, 126: True, 127: True}
+    for rc, failed in cases.items():
+        assert holds(expression, {"verify_lan": {"rc": rc}}) is failed, rc
+
+
+def test_verify_lan_probe_script_is_a_fixed_literal():
+    module, arguments, task = verify_task_named("Check the worker cannot reach the LAN")
+    assert module == "ansible.builtin.command"
+    argv = arguments["argv"]
+    script_index = argv.index("-c")
+    script = argv[script_index + 1]
+    assert "{{" not in script and "{%" not in script
+    assert "socket.socket(socket.AF_INET, socket.SOCK_STREAM)" in script
+    assert "settimeout(5)" in script
+    assert "sys.argv[1]" in script
+    assert "int(sys.argv[2])" in script
+    assert "socket.timeout" in script
+    assert "ConnectionRefusedError" in script
+    assert argv[script_index - 4: script_index] == [
+        "/usr/bin/timeout", "15", "/usr/bin/python3", "-I",
+    ]
+    assert argv[script_index + 2:] == ["{{ item[0] }}", "{{ item[1] }}"]
+    loop = task["loop"]
+    for address in ("verify_worker_gateway", "10.0.0.1", "172.16.0.1",
+                    "192.168.0.1", "100.64.0.1", "169.254.169.254"):
+        assert address in loop
+    assert "product([80, 443])" in loop
+
+
+def test_verify_https_requires_exactly_success():
+    module, arguments, task = verify_task_named("Check the worker can reach public HTTPS")
+    assert module == "ansible.builtin.command"
+    assert "https://example.com/" in arguments["argv"]
+    assert task["failed_when"] == "verify_https.rc != 0"
+    assert holds(task["failed_when"], {"verify_https": {"rc": 0}}) is False
+    assert holds(task["failed_when"], {"verify_https": {"rc": 1}}) is True
+
+
+def test_verify_checks_selinux_before_and_after_reboot():
+    tasks = verify_tasks()
+    names = [task.get("name") for _, _, task in tasks]
+    assert names.index("Check SELinux is enforcing") < names.index("Reboot the worker host")
+    module, arguments, task = verify_task_named("Check SELinux is enforcing")
+    assert module == "ansible.builtin.command"
+    assert arguments["argv"] == ["/usr/bin/getenforce"]
+    assert "Enforcing" in task["failed_when"]
+    post = next(arguments for module, arguments, task in tasks
+                if task.get("name") == "Check the firewall and service after reboot")
+    assert "getenforce" in post
+    assert "Enforcing" in post
 
 
 def test_verify_has_every_check_in_order():
@@ -1057,9 +1249,18 @@ def test_docs_cover_courier_fetch_by_full_sha():
 
 def test_docs_cover_host_key_pinning_and_replacement():
     section = docs_section()
-    assert "HostKeyAlias" in section
-    assert "known_hosts" in section
-    assert "ssh-keygen -R" in section
+    assert section.count("ssh-keyscan -t ed25519 192.0.2.20") == 1
+    assert "ssh-keyscan -t ed25519 192.0.2.20 > worker-hostkey.scan" in section
+    assert "ssh-keygen -lf worker-hostkey.scan" in section
+    assert "worker-hostkey.scan >> ~/.ssh/known_hosts" in section
+    assert "Host orca-worker-host" in section
+    assert "HostName 192.0.2.20" in section
+    assert "HostKeyAlias orca-worker-host" in section
+    assert "StrictHostKeyChecking yes" in section
+    assert "git fetch courier@orca-worker-host:" in section
+    assert "git fetch courier@192.0.2.20:" not in section
+    assert "admin@orca-worker-host" in section
+    assert "ssh-keygen -R orca-worker-host" in section
     assert "fingerprint" in section.lower()
 
 
