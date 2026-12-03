@@ -6,6 +6,7 @@ loaded as YAML, and every fixed setting is checked against the rendered text.
 """
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import re
@@ -32,6 +33,14 @@ HANDLERS_FILE = ROLE / "handlers" / "main.yml"
 WORKER_PLAYBOOK = ANSIBLE / "worker.yml"
 VERIFY_WORKER = ANSIBLE / "tests" / "verify_worker.yml"
 DOCS = REPO / "docs" / "worker-vm.md"
+
+CLOUD_INIT_SUDOERS = (
+    "# Created by cloud-init v. 24.4 on Wed, 03 Dec 2026 09:00:00 +0000\n"
+    "\n"
+    "# User rules for admin\n"
+    "admin ALL=(ALL) NOPASSWD:ALL\n"
+)
+ADMIN_PASSWD = {"admin": ["x", "1000", "1000", "", "/home/admin", "/bin/bash"]}
 
 # ansible-core only registers lookups after plugin loading; the ini lookup needs it.
 init_plugin_loader([])
@@ -664,43 +673,76 @@ def test_admin_is_checked_not_created():
               if module == "ansible.builtin.getent"]
     assert any(arguments.get("key") == "admin" and arguments.get("database") == "passwd"
                for arguments, _ in getent)
-    assert any(arguments.get("key") == "wheel" and arguments.get("database") == "group"
-               for arguments, _ in getent)
+    assert not any(arguments.get("database") == "group" for arguments, _ in getent)
+    assert "wheel" not in (TASKS / "accounts.yml").read_text().lower()
+    slurps = [(path, arguments, task) for path, module, arguments, task in role_tasks()
+              if module == "ansible.builtin.slurp"]
+    assert len(slurps) == 1
+    path, arguments, task = slurps[0]
+    assert path == TASKS / "accounts.yml"
+    assert arguments == {"src": "/etc/sudoers.d/90-cloud-init-users"}
+    assert task.get("register") == "worker_host_admin_sudo_rule"
+    assert task.get("failed_when") is False
+    tasks = list(tasks_of(TASKS / "accounts.yml"))
+    slurp_index = next(index for index, (module, _, _) in enumerate(tasks)
+                       if module == "ansible.builtin.slurp")
+    assert_index = next(index for index, (module, _, _) in enumerate(tasks)
+                        if module == "ansible.builtin.assert")
+    assert slurp_index < assert_index
     assert not any(module == "ansible.builtin.user" and arguments.get("name") == "admin"
                    for _, module, arguments, _ in role_tasks())
-    text = "\n".join(str(assertion) for assertion in asserts_of(TASKS / "accounts.yml"))
-    assert "admin" in text and "wheel" in text
+    # The assert's fail_msg names the path, but it cannot write; only the slurp may act on it.
+    sudoers = [(path, arguments, task) for path, module, arguments, task in role_tasks()
+               if "/etc/sudoers" in str(arguments) and module != "ansible.builtin.assert"]
+    assert sudoers == [slurps[0]]
 
 
-def admin_wheel_assertion():
+def admin_sudo_assertion():
     for assertion in asserts_of(TASKS / "accounts.yml"):
-        if assertion.get("fail_msg") == "cloud-init must have created admin as a wheel member":
+        if "cloud-init's sudo rule for admin" in str(assertion.get("fail_msg", "")):
             return assertion
-    pytest.fail("no admin wheel membership assertion in accounts.yml")
+    pytest.fail("no admin sudo rule assertion in accounts.yml")
+
+
+def test_admin_sudo_assertion_message():
+    fail_msg = admin_sudo_assertion()["fail_msg"]
+    assert "cloud-init's sudo rule for admin" in fail_msg
+    assert "/etc/sudoers.d/90-cloud-init-users" in fail_msg
+    assert "wheel" not in fail_msg
 
 
 @pytest.mark.parametrize(
-    ("members", "admin_passwd", "expected"),
+    ("content", "admin_present", "expected"),
     [
-        ("admin", True, True),
-        ("admin,ops", True, True),
-        ("ops,admin", True, True),
-        ("ops", True, False),
-        ("", True, False),
-        ("administrator", True, False),
-        ("admin", False, False),
+        pytest.param(CLOUD_INIT_SUDOERS, True, True, id="cloud-init-file"),
+        pytest.param("admin ALL=(ALL) NOPASSWD:ALL\n", True, True, id="single-line"),
+        pytest.param(CLOUD_INIT_SUDOERS, False, False, id="admin-missing"),
+        pytest.param("", True, False, id="empty-file"),
+        pytest.param(None, True, False, id="file-missing"),
+        pytest.param("# User rules for ops\nops ALL=(ALL) NOPASSWD:ALL\n",
+                     True, False, id="other-user"),
+        pytest.param("# User rules for administrator\nadministrator ALL=(ALL) NOPASSWD:ALL\n",
+                     True, False, id="administrator-user"),
+        pytest.param("# User rules for admin\n# admin ALL=(ALL) NOPASSWD:ALL\n",
+                     True, False, id="commented-out"),
+        pytest.param("# User rules for admin\nadmin ALL=(ALL) ALL\n",
+                     True, False, id="password-required"),
     ],
 )
-def test_admin_wheel_membership_is_exact(members, admin_passwd, expected):
-    assertion = admin_wheel_assertion()
-    passwd = {"admin": ["x", "1000", "1000", "Admin", "/home/admin", "/bin/bash"]} if admin_passwd else {}
+def test_admin_sudo_rule_is_exact(content, admin_present, expected):
     variables = {
-        "ansible_facts": {
-            "getent_passwd": passwd,
-            "getent_group": {"wheel": ["x", "10", members]},
-        }
+        "ansible_facts": {"getent_passwd": ADMIN_PASSWD if admin_present else {}},
+        "worker_host_admin_sudo_rule": (
+            {
+                "content": base64.b64encode(content.encode()).decode(),
+                "encoding": "base64",
+                "source": "/etc/sudoers.d/90-cloud-init-users",
+            }
+            if content is not None
+            else {"failed": True, "msg": "file not found"}
+        ),
     }
-    assert holds(assertion["that"], variables) is expected
+    assert holds(admin_sudo_assertion()["that"], variables) is expected
 
 
 def test_no_sudo_or_docker_for_worker_or_courier():
@@ -1811,6 +1853,16 @@ def test_docs_cover_host_key_pinning_and_replacement():
     assert "admin@orca-worker-host" in section
     assert "ssh-keygen -R orca-worker-host" in section
     assert "fingerprint" in section.lower()
+
+
+def test_docs_cover_admin_sudo_rule():
+    section = docs_section()
+    assert "/etc/sudoers.d/90-cloud-init-users" in section
+    assert "admin ALL=(ALL) NOPASSWD:ALL" in section
+    assert "passwordless sudo" in section
+    assert "`adm`" in section
+    assert "`systemd-journal`" in section
+    assert "wheel member" not in section
 
 
 def test_docs_use_fictional_addresses():
