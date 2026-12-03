@@ -124,19 +124,95 @@
       ansible.builtin.set_fact:
         verify_worker_temp_probe: "/tmp/.verify-worker-private-{{ 100000000 | random }}"
 
+    - name: Create the private temporary file probe inside the service
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/touch
+          - "{{ verify_worker_temp_probe }}"
+      changed_when: false
+
+    - name: Find the private temporary file probe on the host
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/find
+          - /tmp
+          - -path
+          - "/tmp/systemd-private-*-orca-worker.service-*/tmp/{{ verify_worker_temp_probe | basename }}"
+          - -print
+      register: verify_probe_before
+      changed_when: false
+
+    - name: Stat the plain host temporary path
+      ansible.builtin.stat:
+        path: "{{ verify_worker_temp_probe }}"
+      register: verify_probe_plain
+
     - name: Check the worker temporary files are private
+      ansible.builtin.assert:
+        that:
+          - verify_probe_before.stdout_lines | length == 1
+          - not verify_probe_plain.stat.exists
+        fail_msg: the worker temporary file must exist only in the private namespace
+        quiet: true
+
+    - name: Restart the worker service to clear private temporary files
+      ansible.builtin.systemd_service:
+        name: orca-worker
+        state: restarted
+
+    - name: Read the worker service identity after the restart
       ansible.builtin.shell: |
         set -euo pipefail
-        nsenter --target "{{ verify_identity.stdout_lines[0] | trim }}" --mount \
-          --setuid "{{ verify_identity.stdout_lines[1] | trim }}" \
-          --setgid "{{ verify_identity.stdout_lines[2] | trim }}" \
-          /usr/bin/touch "{{ verify_worker_temp_probe }}"
-        test ! -e "{{ verify_worker_temp_probe }}"
-        nsenter --target "{{ verify_identity.stdout_lines[0] | trim }}" --mount \
-          --setuid "{{ verify_identity.stdout_lines[1] | trim }}" \
-          --setgid "{{ verify_identity.stdout_lines[2] | trim }}" \
-          /usr/bin/rm -f "{{ verify_worker_temp_probe }}"
+        systemctl show --property MainPID --value orca-worker
+        id -u worker
+        id -g worker
+      register: verify_identity
       changed_when: false
+
+    - name: Find the probe after the restart
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/find
+          - /tmp
+          - -path
+          - "/tmp/systemd-private-*-orca-worker.service-*/tmp/{{ verify_worker_temp_probe | basename }}"
+          - -print
+      register: verify_probe_after
+      changed_when: false
+
+    - name: Check the probe is absent inside the new service namespace
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/nsenter
+          - --target
+          - "{{ verify_identity.stdout_lines[0] | trim }}"
+          - --mount
+          - --setuid
+          - "{{ verify_identity.stdout_lines[1] | trim }}"
+          - --setgid
+          - "{{ verify_identity.stdout_lines[2] | trim }}"
+          - /usr/bin/test
+          - "!"
+          - -e
+          - "{{ verify_worker_temp_probe }}"
+      register: verify_probe_namespace_after
+      changed_when: false
+
+    - name: Check private temporary files are removed with the service
+      ansible.builtin.assert:
+        that:
+          - verify_probe_after.stdout_lines | length == 0
+          - verify_probe_namespace_after.rc == 0
+        fail_msg: the service restart must remove its private temporary files
+        quiet: true
 
     - name: Check the worker cannot reach the LAN
       ansible.builtin.command:
@@ -255,6 +331,22 @@
       register: verify_selinux
       changed_when: false
       failed_when: verify_selinux.stdout | trim != 'Enforcing'
+
+    - name: Check runtime files are not group- or other-writable
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/find
+          - /opt/orca-worker
+          - -xdev
+          - "!"
+          - -type
+          - l
+          - -perm
+          - /022
+          - -print
+      register: verify_runtime_modes
+      changed_when: false
+      failed_when: verify_runtime_modes.stdout != ""
 
     - name: Reboot the worker host
       ansible.builtin.reboot:

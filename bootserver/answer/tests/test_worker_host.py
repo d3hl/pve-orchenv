@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -792,10 +795,10 @@ EXPECTED_PATHS = {
     "/opt/orca-worker/node-v24.1.0": ("root", "root", "0755"),
     "/opt/orca-worker/opencode-2.1.4": ("root", "root", "0755"),
     "/opt/orca-worker/orca-1.4.281": ("root", "root", "0755"),
-    "/opt/orca-worker/bin/node": ("root", "root", "0777"),
-    "/opt/orca-worker/bin/npm": ("root", "root", "0777"),
-    "/opt/orca-worker/bin/npx": ("root", "root", "0777"),
-    "/opt/orca-worker/bin/opencode": ("root", "root", "0777"),
+    "/opt/orca-worker/bin/node": ("root", "root", None),
+    "/opt/orca-worker/bin/npm": ("root", "root", None),
+    "/opt/orca-worker/bin/npx": ("root", "root", None),
+    "/opt/orca-worker/bin/opencode": ("root", "root", None),
     "/etc/systemd/system/orca-worker.service": ("root", "root", "0644"),
 }
 
@@ -808,7 +811,7 @@ def path_arguments():
         if not isinstance(arguments, dict):
             continue
         path = arguments.get("dest", arguments.get("path"))
-        if not path or "owner" not in arguments:
+        if not path or "owner" not in arguments or arguments.get("recurse"):
             continue
         if "{{ item }}" in path and task.get("loop"):
             for item in task["loop"]:
@@ -825,7 +828,7 @@ def test_managed_paths_owners_and_modes():
         paths[path] = (
             arguments["owner"],
             arguments["group"],
-            render_value(arguments["mode"], FICTIONAL),
+            render_value(arguments.get("mode"), FICTIONAL),
         )
     assert paths == EXPECTED_PATHS
 
@@ -864,6 +867,72 @@ def test_runtimes_are_root_owned():
     for path, arguments in path_arguments():
         if path.startswith("/opt/orca-worker"):
             assert arguments["owner"] == "root" and arguments["group"] == "root"
+
+
+def test_link_tasks_never_set_a_mode():
+    links = [
+        (path, arguments, task)
+        for path, module, arguments, task in role_tasks()
+        if module == "ansible.builtin.file"
+        and isinstance(arguments, dict)
+        and arguments.get("state") == "link"
+    ]
+    assert len(links) == 4
+    for path, arguments, task in links:
+        assert "mode" not in arguments, (path, task.get("name"))
+        assert arguments.get("follow") is False, (path, task.get("name"))
+
+
+def test_runtime_trees_drop_group_and_other_write():
+    tasks = list(role_tasks())
+    paths = [
+        "/opt/orca-worker/node-v{{ worker_host_node_version }}",
+        "/opt/orca-worker/opencode-{{ worker_host_opencode_version }}",
+        "/opt/orca-worker/orca-{{ worker_host_orca_version }}",
+    ]
+    for template_path in paths:
+        path = render_text(template_path, FICTIONAL)
+        unarchive_index = next(
+            index for index, (_, module, arguments, _) in enumerate(tasks)
+            if module == "ansible.builtin.unarchive"
+            and render_value(arguments["dest"], FICTIONAL) == path
+        )
+        matches = [
+            (index, arguments)
+            for index, (_, module, arguments, _) in enumerate(tasks)
+            if module == "ansible.builtin.file"
+            and isinstance(arguments, dict)
+            and arguments.get("recurse") is True
+            and render_value(arguments.get("path"), FICTIONAL) == path
+        ]
+        assert len(matches) == 1, path
+        index, arguments = matches[0]
+        assert index > unarchive_index, path
+        assert arguments["owner"] == "root" and arguments["group"] == "root"
+        assert render_value(arguments["mode"], FICTIONAL) == "go-w"
+
+
+def _mode_values(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "mode":
+                yield item
+            else:
+                yield from _mode_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _mode_values(item)
+
+
+def test_no_managed_mode_is_group_or_other_writable():
+    for path, _, arguments, task in role_tasks():
+        for mode in _mode_values(arguments):
+            if isinstance(mode, int):
+                assert mode & 0o022 == 0, (path, task.get("name"), mode)
+            elif re.fullmatch(r"0?[0-7]{3}", str(mode)):
+                assert int(str(mode), 8) & 0o022 == 0, (path, task.get("name"), mode)
+            else:
+                assert mode == "go-w", (path, task.get("name"), mode)
 
 
 def test_journal_capped_at_1g():
@@ -1060,6 +1129,7 @@ VERIFY_CHECKS = [
     "Check the worker cannot write the context directory",
     "Check the worker can write its state directory",
     "Check the worker temporary files are private",
+    "Check private temporary files are removed with the service",
     "Check the worker cannot reach the LAN",
     "Check the worker can reach public HTTPS",
     "Check the worker has no sudo or Docker",
@@ -1067,6 +1137,7 @@ VERIFY_CHECKS = [
     "Check the service listens on loopback only",
     "Check IPv6 is disabled",
     "Check SELinux is enforcing",
+    "Check runtime files are not group- or other-writable",
     "Reboot the worker host",
     "Check the firewall and service after reboot",
 ]
@@ -1088,6 +1159,58 @@ def verify_task_named(name):
     pytest.fail(f"no verify task named {name!r}")
 
 
+def lan_probe_script():
+    _, arguments, _ = verify_task_named("Check the worker cannot reach the LAN")
+    argv = arguments["argv"]
+    return argv[argv.index("-c") + 1]
+
+
+def lan_probe_failed_when():
+    _, _, task = verify_task_named("Check the worker cannot reach the LAN")
+    return task["failed_when"]
+
+
+def run_lan_probe(address, port, socket_factory=None, script=None) -> int:
+    """Run the real LAN probe script and return its exit code.
+
+    With no factory the script runs as an isolated subprocess. With a factory it is
+    exec'd in a fresh namespace so the test can control socket.socket; SystemExit
+    codes are returned directly and any other exception maps to 1.
+    """
+    if script is None:
+        script = lan_probe_script()
+    if socket_factory is None:
+        completed = subprocess.run(
+            [sys.executable, "-I", "-c", script, address, str(port)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        return completed.returncode
+    namespace = {"__name__": "__main__"}
+    original_argv, original_socket = sys.argv, socket.socket
+    sys.argv = ["-c", address, str(port)]
+    socket.socket = socket_factory
+    try:
+        exec(compile(script, "<lan-probe>", "exec"), namespace)
+    except SystemExit as error:
+        return 0 if error.code is None else int(error.code)
+    except BaseException:
+        return 1
+    finally:
+        sys.argv, socket.socket = original_argv, original_socket
+    return 0
+
+
+def _socket_factory_raising(error_factory):
+    class _Socket:
+        def settimeout(self, value):
+            pass
+
+        def connect(self, address):
+            raise error_factory()
+
+    return lambda *args, **kwargs: _Socket()
+
+
 def test_verify_system_write_probe_skips_private_tmp():
     _, _, task = verify_task_named("Check the worker cannot write system paths")
     assert task["loop"] == ["/etc", "/usr/local", "/opt/orca-worker", "/usr"]
@@ -1104,14 +1227,85 @@ def test_verify_private_tmp_probe_is_created_in_the_namespace_only():
     assert probe.startswith("/tmp/.verify-worker-private-")
     assert "random" in probe
     module, arguments, task = verify_task_named(
-        "Check the worker temporary files are private"
+        "Create the private temporary file probe inside the service"
     )
-    assert module == "ansible.builtin.shell"
-    for token in ("nsenter", "--target", "--mount", "--setuid", "--setgid",
-                  "/usr/bin/touch", "/usr/bin/rm -f", "test ! -e"):
-        assert token in arguments, token
-    assert arguments.count("{{ verify_worker_temp_probe }}") == 3
+    assert module == "ansible.builtin.command"
+    argv = arguments["argv"]
+    assert "nsenter" in argv[0]
+    for token in ("--target", "--mount", "--setuid", "--setgid", "/usr/bin/touch"):
+        assert token in argv, token
+    assert "/usr/bin/rm" not in " ".join(argv)
+    assert "{{ verify_worker_temp_probe }}" in argv
     assert task["changed_when"] is False
+
+
+PROBE_LIFECYCLE = [
+    "Choose a unique private temporary file probe",
+    "Create the private temporary file probe inside the service",
+    "Find the private temporary file probe on the host",
+    "Check the worker temporary files are private",
+    "Restart the worker service to clear private temporary files",
+    "Read the worker service identity after the restart",
+    "Find the probe after the restart",
+    "Check the probe is absent inside the new service namespace",
+    "Check private temporary files are removed with the service",
+    "Reboot the worker host",
+]
+
+
+def test_verify_private_tmp_lifecycle_is_ordered_before_reboot():
+    names = [task.get("name") for _, _, task in verify_tasks()]
+    positions = [names.index(name) for name in PROBE_LIFECYCLE]
+    assert positions == sorted(positions)
+    assert len(set(positions)) == len(PROBE_LIFECYCLE)
+
+
+def test_verify_probe_find_patterns_name_the_probe():
+    for name in (
+        "Find the private temporary file probe on the host",
+        "Find the probe after the restart",
+    ):
+        module, arguments, task = verify_task_named(name)
+        assert module == "ansible.builtin.command"
+        assert arguments["argv"] == [
+            "/usr/bin/find",
+            "/tmp",
+            "-path",
+            "/tmp/systemd-private-*-orca-worker.service-*/tmp/"
+            "{{ verify_worker_temp_probe | basename }}",
+            "-print",
+        ]
+        assert task["changed_when"] is False
+
+
+def _private_tmp_assertion(name):
+    _, _, task = verify_task_named(name)
+    assert "ansible.builtin.assert" in task, name
+    return task["ansible.builtin.assert"]["that"]
+
+
+@pytest.mark.parametrize("before_lines,plain_exists,after_lines,after_rc,accepted", [
+    (["/tmp/systemd-private-x/tmp/.verify-worker-private-1"], False, [], 0, True),
+    (["/tmp/systemd-private-x/tmp/.verify-worker-private-1",
+      "/tmp/systemd-private-y/tmp/.verify-worker-private-1"], False, [], 0, False),
+    ([], False, [], 0, False),
+    (["/tmp/systemd-private-x/tmp/.verify-worker-private-1"], True, [], 0, False),
+    (["/tmp/systemd-private-x/tmp/.verify-worker-private-1"], False, ["a"], 0, False),
+    (["/tmp/systemd-private-x/tmp/.verify-worker-private-1"], False, [], 1, False),
+])
+def test_verify_private_tmp_assertions(before_lines, plain_exists, after_lines,
+                                       after_rc, accepted):
+    variables = {
+        "verify_probe_before": {"stdout_lines": before_lines},
+        "verify_probe_plain": {"stat": {"exists": plain_exists}},
+        "verify_probe_after": {"stdout_lines": after_lines},
+        "verify_probe_namespace_after": {"rc": after_rc},
+    }
+    before = _private_tmp_assertion("Check the worker temporary files are private")
+    after = _private_tmp_assertion(
+        "Check private temporary files are removed with the service"
+    )
+    assert all(holds(condition, variables) for condition in before + after) is accepted
 
 
 def test_verify_lan_probe_denies_only_timeout_or_refusal():
@@ -1146,6 +1340,61 @@ def test_verify_lan_probe_script_is_a_fixed_literal():
     assert "product([80, 443])" in loop
 
 
+def test_lan_probe_script_connected_returns_0():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        address, port = listener.getsockname()
+        rc = run_lan_probe(address, port)
+    finally:
+        listener.close()
+    assert rc == 0
+    assert holds(lan_probe_failed_when(), {"verify_lan": {"rc": rc}}) is True
+
+
+def test_lan_probe_script_refused_returns_11():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    address, port = listener.getsockname()
+    listener.close()
+    rc = run_lan_probe(address, port)
+    assert rc == 11
+    assert holds(lan_probe_failed_when(), {"verify_lan": {"rc": rc}}) is False
+
+
+def test_lan_probe_script_timeout_returns_10():
+    factory = _socket_factory_raising(lambda: socket.timeout("timed out"))
+    rc = run_lan_probe("192.0.2.1", 80, socket_factory=factory)
+    assert rc == 10
+    assert holds(lan_probe_failed_when(), {"verify_lan": {"rc": rc}}) is False
+
+
+def test_lan_probe_script_unexpected_error_returns_1():
+    factory = _socket_factory_raising(lambda: OSError("network unreachable"))
+    rc = run_lan_probe("192.0.2.1", 80, socket_factory=factory)
+    assert rc == 1
+    assert holds(lan_probe_failed_when(), {"verify_lan": {"rc": rc}}) is True
+
+
+def test_lan_probe_tests_catch_a_bypass():
+    script = lan_probe_script()
+    connect = "sock.connect((sys.argv[1], int(sys.argv[2])))"
+    assert connect in script
+    target = next(line for line in script.splitlines() if connect in line)
+    indent = target[: target.index(connect)]
+    bypass = script.replace(target, indent + "sys.exit(10)\n" + target, 1)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        address, port = listener.getsockname()
+        rc = run_lan_probe(address, port, script=bypass)
+    finally:
+        listener.close()
+    assert rc == 10
+
+
 def test_verify_https_requires_exactly_success():
     module, arguments, task = verify_task_named("Check the worker can reach public HTTPS")
     assert module == "ansible.builtin.command"
@@ -1167,6 +1416,30 @@ def test_verify_checks_selinux_before_and_after_reboot():
                 if task.get("name") == "Check the firewall and service after reboot")
     assert "getenforce" in post
     assert "Enforcing" in post
+
+
+def test_verify_runtime_files_are_not_group_or_other_writable():
+    module, arguments, task = verify_task_named(
+        "Check runtime files are not group- or other-writable"
+    )
+    assert module == "ansible.builtin.command"
+    assert arguments["argv"] == [
+        "/usr/bin/find",
+        "/opt/orca-worker",
+        "-xdev",
+        "!",
+        "-type",
+        "l",
+        "-perm",
+        "/022",
+        "-print",
+    ]
+    assert task["changed_when"] is False
+    expression = task["failed_when"]
+    assert holds(expression, {"verify_runtime_modes": {"stdout": ""}}) is False
+    assert holds(
+        expression, {"verify_runtime_modes": {"stdout": "/opt/orca-worker/x\n"}}
+    ) is True
 
 
 def test_verify_has_every_check_in_order():

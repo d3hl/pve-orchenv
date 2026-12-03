@@ -56,6 +56,15 @@
     owner: root
     group: root
 
+- name: Restrict the Node.js runtime tree to the owner
+  ansible.builtin.file:
+    path: /opt/orca-worker/node-v{{ worker_host_node_version }}
+    state: directory
+    recurse: true
+    owner: root
+    group: root
+    mode: "go-w"
+
 - name: Create the OpenCode runtime directory
   ansible.builtin.file:
     path: /opt/orca-worker/opencode-{{ worker_host_opencode_version }}
@@ -71,6 +80,15 @@
     remote_src: true
     owner: root
     group: root
+
+- name: Restrict the OpenCode runtime tree to the owner
+  ansible.builtin.file:
+    path: /opt/orca-worker/opencode-{{ worker_host_opencode_version }}
+    state: directory
+    recurse: true
+    owner: root
+    group: root
+    mode: "go-w"
 
 - name: Create the Orca runtime directory
   ansible.builtin.file:
@@ -90,15 +108,24 @@
     owner: root
     group: root
 
+- name: Restrict the Orca runtime tree to the owner
+  ansible.builtin.file:
+    path: /opt/orca-worker/orca-{{ worker_host_orca_version }}
+    state: directory
+    recurse: true
+    owner: root
+    group: root
+    mode: "go-w"
+
 - name: Link Node.js into the runtime bin directory
   ansible.builtin.file:
     src: /opt/orca-worker/node-v{{ worker_host_node_version }}/bin/node
     dest: /opt/orca-worker/bin/node
     state: link
     force: true
+    follow: false
     owner: root
     group: root
-    mode: "0777"
 
 - name: Link npm into the runtime bin directory
   ansible.builtin.file:
@@ -106,9 +133,9 @@
     dest: /opt/orca-worker/bin/npm
     state: link
     force: true
+    follow: false
     owner: root
     group: root
-    mode: "0777"
 
 - name: Link npx into the runtime bin directory
   ansible.builtin.file:
@@ -116,9 +143,9 @@
     dest: /opt/orca-worker/bin/npx
     state: link
     force: true
+    follow: false
     owner: root
     group: root
-    mode: "0777"
 
 - name: Link OpenCode into the runtime bin directory
   ansible.builtin.file:
@@ -126,6 +153,6 @@
     dest: /opt/orca-worker/bin/opencode
     state: link
     force: true
+    follow: false
     owner: root
     group: root
-    mode: "0777"
