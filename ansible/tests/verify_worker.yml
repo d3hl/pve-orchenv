@@ -32,6 +32,23 @@
   vars_files:
     - ../roles/worker_host/vars/main.yml
   tasks:
+    - name: Check the worker can read the Orca runtime
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/runuser
+          - -u
+          - worker
+          - --
+          - /usr/bin/test
+          - "{{ item[0] }}"
+          - "{{ item[1] }}"
+      loop:
+        - ["-r", "/opt/orca-worker/orca-{{ worker_host_orca_version }}/resources/app.asar"]
+        - ["-x", "/opt/orca-worker/orca-{{ worker_host_orca_version }}/orca-ide"]
+      register: verify_runtime_read
+      changed_when: false
+      failed_when: verify_runtime_read.rc != 0
+
     - name: Check the worker service is running
       ansible.builtin.command:
         argv:

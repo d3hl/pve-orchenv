@@ -326,8 +326,11 @@ worker:worker so the courier can read through group `worker`, while `config`, `d
 `/srv/orca-context` (`0750` courier:worker) and `/srv` stays root-owned. The journal is
 capped at 1G, chrony uses only the named NTP server, and `/etc/ssh/authorized_keys` holds
 the two keys with root ownership. Runtimes are unpacked root-owned under
-`/opt/orca-worker`; no runtime path is owned or writable by `worker`. The distribution
-`python3` is Python 3.12 and provides venv.
+`/opt/orca-worker`; no runtime path is owned or writable by `worker`. The Orca tarball
+ships private (`0700`) directories such as `resources/`, so after unpacking the role sets
+`go-w,go+rX` recursively on the Node.js, OpenCode and Orca trees: every tree is readable and traversable
+by every user, including `worker`, and writable only by root (setuid bits and owner rights are
+unchanged). The distribution `python3` is Python 3.12 and provides venv.
 
 The role also links `/opt/orca-worker/bin/opencode2` to the pinned OpenCode binary, the
 command Orca's `opencode2` agent starts, and installs two root-owned `0644` configuration
@@ -415,8 +418,10 @@ Do not disable host-key checking.
 ### Live check and updates
 
 Run the live check from the repository root after configure and after every deliberate
-update. It first fails when the service is not running with a main PID, and when `ldd`
-reports a missing library for `orca-ide`, `node` or `opencode`. It rejects capabilities,
+update. It fails first when `worker` cannot read the Orca runtime (`test -r` on
+`resources/app.asar` and `test -x` on `orca-ide`, run as `worker` through `runuser`), then
+when the service is not running with a main PID, and when `ldd` reports a missing library
+for `orca-ide`, `node` or `opencode`. It rejects capabilities,
 system or context writes, LAN reachability, wrong resource
 limits, a non-loopback listener, enabled IPv6 and a failed reboot, and it checks that the
 worker runs OpenCode 2.1.4, reads the pinned model and reports the worker git identity:

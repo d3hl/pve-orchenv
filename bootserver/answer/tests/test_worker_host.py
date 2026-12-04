@@ -9,8 +9,10 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +20,7 @@ from pathlib import Path
 import pytest
 import yaml
 from ansible.errors import AnsibleError
+from ansible.module_utils.basic import AnsibleModule
 from ansible.parsing.dataloader import DataLoader
 from ansible.plugins.loader import init_plugin_loader
 from ansible.template import Templar, trust_as_template
@@ -41,6 +44,8 @@ CLOUD_INIT_SUDOERS = (
     "admin ALL=(ALL) NOPASSWD:ALL\n"
 )
 ADMIN_PASSWD = {"admin": ["x", "1000", "1000", "", "/home/admin", "/bin/bash"]}
+
+RUNTIME_TREE_MODE = "go-w,go+rX"
 
 # ansible-core only registers lookups after plugin loading; the ini lookup needs it.
 init_plugin_loader([])
@@ -253,6 +258,13 @@ def render_value(value, variables=None):
     if isinstance(value, dict):
         return {key: render_value(item, variables) for key, item in value.items()}
     return value
+
+
+def symbolic_mode_result(symbolic_mode: str, file_type: int, mode: int) -> int:
+    return AnsibleModule._symbolic_mode_to_octal(
+        os.stat_result((file_type | mode, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+        symbolic_mode,
+    )
 
 
 def holds(conditions, variables):
@@ -1133,7 +1145,7 @@ def test_runtime_config_tasks_are_declarative():
             assert needle not in text, (task.get("name"), needle)
 
 
-def test_runtime_trees_drop_group_and_other_write():
+def test_runtime_trees_are_readable_and_root_writable():
     tasks = list(role_tasks())
     paths = [
         "/opt/orca-worker/node-v{{ worker_host_node_version }}",
@@ -1159,7 +1171,41 @@ def test_runtime_trees_drop_group_and_other_write():
         index, arguments = matches[0]
         assert index > unarchive_index, path
         assert arguments["owner"] == "root" and arguments["group"] == "root"
-        assert render_value(arguments["mode"], FICTIONAL) == "go-w"
+        assert render_value(arguments["mode"], FICTIONAL) == RUNTIME_TREE_MODE
+
+
+@pytest.mark.parametrize(
+    ("file_type", "before", "after"),
+    [
+        pytest.param(stat.S_IFDIR, 0o700, 0o755, id="private-dir"),
+        pytest.param(stat.S_IFREG, 0o600, 0o644, id="private-file"),
+        pytest.param(stat.S_IFREG, 0o700, 0o755, id="private-executable"),
+        pytest.param(stat.S_IFREG, 0o4755, 0o4755, id="setuid-file"),
+        pytest.param(stat.S_IFDIR, 0o777, 0o755, id="world-writable-dir"),
+    ],
+)
+def test_runtime_tree_mode_effect(file_type, before, after):
+    tasks = list(role_tasks())
+    paths = [
+        "/opt/orca-worker/node-v{{ worker_host_node_version }}",
+        "/opt/orca-worker/opencode-{{ worker_host_opencode_version }}",
+        "/opt/orca-worker/orca-{{ worker_host_orca_version }}",
+    ]
+    for template_path in paths:
+        path = render_text(template_path, FICTIONAL)
+        matches = [
+            arguments
+            for _, module, arguments, _ in tasks
+            if module == "ansible.builtin.file"
+            and isinstance(arguments, dict)
+            and arguments.get("recurse") is True
+            and render_value(arguments.get("path"), FICTIONAL) == path
+        ]
+        assert len(matches) == 1, path
+        arguments = matches[0]
+        assert symbolic_mode_result(
+            render_value(arguments["mode"], FICTIONAL), file_type, before
+        ) == after, path
 
 
 def _mode_values(value):
@@ -1182,7 +1228,17 @@ def test_no_managed_mode_is_group_or_other_writable():
             elif re.fullmatch(r"0?[0-7]{3}", str(mode)):
                 assert int(str(mode), 8) & 0o022 == 0, (path, task.get("name"), mode)
             else:
-                assert mode == "go-w", (path, task.get("name"), mode)
+                assert mode == RUNTIME_TREE_MODE, (path, task.get("name"), mode)
+                assert symbolic_mode_result(mode, stat.S_IFDIR, 0o777) & 0o022 == 0, (
+                    path,
+                    task.get("name"),
+                    mode,
+                )
+                assert symbolic_mode_result(mode, stat.S_IFREG, 0o666) & 0o022 == 0, (
+                    path,
+                    task.get("name"),
+                    mode,
+                )
 
 
 def test_journal_capped_at_1g():
@@ -1499,6 +1555,7 @@ def test_configure_play_targets_only_worker_host():
 
 
 VERIFY_CHECKS = [
+    "Check the worker can read the Orca runtime",
     "Check the worker service is running",
     "Check the runtimes resolve every shared library",
     "Read the worker service identity",
@@ -1575,6 +1632,34 @@ VERIFY_SERVICE_STDOUT_CASES = [
     ),
     ("", True),
 ]
+
+
+def test_verify_checks_worker_can_read_orca_runtime():
+    name = "Check the worker can read the Orca runtime"
+    module, arguments, task = verify_task_named(name)
+    assert module == "ansible.builtin.command"
+    assert arguments["argv"] == [
+        "/usr/sbin/runuser",
+        "-u",
+        "worker",
+        "--",
+        "/usr/bin/test",
+        "{{ item[0] }}",
+        "{{ item[1] }}",
+    ]
+    assert task["loop"] == [
+        ["-r", "/opt/orca-worker/orca-{{ worker_host_orca_version }}/resources/app.asar"],
+        ["-x", "/opt/orca-worker/orca-{{ worker_host_orca_version }}/orca-ide"],
+    ]
+    assert render_value(task["loop"]) == [
+        ["-r", "/opt/orca-worker/orca-1.4.281/resources/app.asar"],
+        ["-x", "/opt/orca-worker/orca-1.4.281/orca-ide"],
+    ]
+    assert task["register"] == "verify_runtime_read"
+    assert task["changed_when"] is False
+    assert holds(task["failed_when"], {"verify_runtime_read": {"rc": 0}}) is False
+    assert holds(task["failed_when"], {"verify_runtime_read": {"rc": 1}}) is True
+    assert load_yaml(VERIFY_WORKER)[1]["tasks"][0]["name"] == name
 
 
 def test_verify_checks_service_running_before_proc():
@@ -2097,6 +2182,20 @@ def test_verify_targets_only_worker_host():
 
 
 # --- documentation ----------------------------------------------------------
+
+
+def test_docs_cover_runtime_tree_modes():
+    section = docs_section()
+    for text in (
+        "0700",
+        "go-w,go+rX",
+        "readable and traversable",
+        "writable only by root",
+        "runuser",
+        "app.asar",
+        "fails first when `worker` cannot read the Orca runtime",
+    ):
+        assert text in section, text
 
 
 def test_docs_cover_electron_libraries_and_stay_up_checks():
