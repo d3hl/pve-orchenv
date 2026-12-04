@@ -56,6 +56,8 @@
     owner: root
     group: root
 
+# Vendor tarballs can ship private 0700 directories (Orca's resources/), so each tree
+# is made readable and traversable by every user, including worker, and writable only by root.
 - name: Restrict the Node.js runtime tree to the owner
   ansible.builtin.file:
     path: /opt/orca-worker/node-v{{ worker_host_node_version }}
@@ -63,7 +65,7 @@
     recurse: true
     owner: root
     group: root
-    mode: "go-w"
+    mode: "go-w,go+rX"
 
 - name: Create the OpenCode runtime directory
   ansible.builtin.file:
@@ -88,7 +90,7 @@
     recurse: true
     owner: root
     group: root
-    mode: "go-w"
+    mode: "go-w,go+rX"
 
 - name: Create the Orca runtime directory
   ansible.builtin.file:
@@ -115,7 +117,7 @@
     recurse: true
     owner: root
     group: root
-    mode: "go-w"
+    mode: "go-w,go+rX"
 
 - name: Link Node.js into the runtime bin directory
   ansible.builtin.file:
