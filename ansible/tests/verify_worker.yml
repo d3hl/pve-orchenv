@@ -483,6 +483,12 @@
       ansible.builtin.reboot:
         reboot_timeout: 600
 
+    - name: Wait for the worker service port after reboot
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ worker_host_port }}"
+        timeout: 120
+
     - name: Check the firewall and service after reboot
       ansible.builtin.shell: |
         set -euo pipefail
