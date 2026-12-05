@@ -41,6 +41,14 @@
       - pango
     state: present
 
+# community.general.sefcontext needs the SELinux file context tools.
+- name: Install the SELinux file context tools
+  ansible.builtin.dnf:
+    name:
+      - policycoreutils-python-utils
+      - python3-libsemanage
+    state: present
+
 - name: Remove container runtimes and unattended upgrades
   ansible.builtin.dnf:
     name:

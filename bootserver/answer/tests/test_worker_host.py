@@ -159,6 +159,11 @@ ELECTRON_LIBRARIES = {
     "pango",
 }
 
+SELINUX_PACKAGES = {
+    "policycoreutils-python-utils",
+    "python3-libsemanage",
+}
+
 ABSENT_PACKAGES = {
     "docker-ce",
     "docker-ce-cli",
@@ -935,7 +940,7 @@ def test_worker_host_package_sets_are_exact():
                for name in arguments["name"]}
     absent = {name for arguments, _ in dnf if arguments.get("state") == "absent"
               for name in arguments["name"]}
-    assert present == BASE_PACKAGES | ELECTRON_LIBRARIES
+    assert present == BASE_PACKAGES | ELECTRON_LIBRARIES | SELINUX_PACKAGES
     assert absent == ABSENT_PACKAGES
     for arguments, task in dnf:
         assert arguments.get("state") in ("present", "absent"), task.get("name")
@@ -950,6 +955,22 @@ def test_electron_libraries_have_their_own_task():
     assert arguments["state"] == "present"
     assert set(arguments["name"]) == ELECTRON_LIBRARIES
     assert len(arguments["name"]) == 20
+
+
+def test_selinux_tools_have_their_own_task():
+    path, module, arguments, task = task_named("Install the SELinux file context tools")
+    assert path == TASKS / "packages.yml"
+    assert module == "ansible.builtin.dnf"
+    assert arguments == {
+        "name": ["policycoreutils-python-utils", "python3-libsemanage"],
+        "state": "present",
+    }
+    imports = [
+        task["ansible.builtin.import_tasks"]
+        for task in load_yaml(TASKS / "main.yml") or []
+        if "ansible.builtin.import_tasks" in task
+    ]
+    assert imports.index("packages.yml") < imports.index("service.yml")
 
 
 EXPECTED_PATHS = {
@@ -1399,12 +1420,45 @@ SERVE_RESOLVE_ARGV = [
     "/opt/orca-worker/orca-{{ worker_host_orca_version }}/resources/app.asar",
 ]
 
+SERVE_BIN_FCONTEXT = (
+    "/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?"
+)
+
+SERVE_RELABEL_ARGV = [
+    "/usr/sbin/restorecon",
+    "-R",
+    "-v",
+    "/var/lib/orca-worker/orca-serve/orcad-artifacts",
+]
+
+SERVE_SERVICE_RUN_ARGV = [
+    "/usr/bin/systemd-run",
+    "--wait",
+    "--pipe",
+    "--quiet",
+    "--collect",
+    "-p",
+    "User=worker",
+    "{{ worker_host_serve_runtime }}",
+    "--version",
+]
+
+SERVE_SERVICE_FAIL_MSG = (
+    "the Orca server runtime did not start as worker in a systemd service; check its "
+    "SELinux label (ls -Z, expect bin_t) and read journalctl -u orca-worker; "
+    "orca-worker.service was not installed"
+)
+
 SERVICE_TASKS = [
     "Resolve the worker server runtime",
     "Select the worker server runtime line",
     "Check the selection entry printed one runtime line",
     "Read the worker server runtime paths",
     "Check the worker server runtime paths",
+    "Label the worker server runtime bin_t",
+    "Relabel the worker server runtime",
+    "Run the worker server runtime as a service",
+    "Check the worker server runtime runs as a service",
     "Install the worker service unit",
     "Reload systemd",
     "Enable and start the worker service",
@@ -1475,11 +1529,94 @@ def test_service_resolves_runtime_first():
     assert install > 4
 
 
+def test_service_labels_runtime_bin_t():
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    assert tasks[5][0] == "community.general.sefcontext"
+    assert tasks[5][1] == {
+        "target": SERVE_BIN_FCONTEXT,
+        "setype": "bin_t",
+        "state": "present",
+    }
+    assert "notify" not in tasks[5][2]
+    fcontexts = [
+        (path, arguments, task)
+        for path, module, arguments, task in role_tasks()
+        if module == "community.general.sefcontext"
+    ]
+    assert len(fcontexts) == 1
+    for path in TASKS.glob("*.yml"):
+        text = path.read_text()
+        for forbidden in ("setenforce", "chcon", "semodule", "semanage permissive"):
+            assert forbidden not in text, (path, forbidden)
+
+
+def test_service_relabels_after_selection():
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    assert tasks[6][0] == "ansible.builtin.command"
+    assert tasks[6][1] == {"argv": SERVE_RELABEL_ARGV}
+    assert tasks[6][2].get("register") == "worker_host_serve_relabel"
+    assert "notify" not in tasks[6][2]
+    assert isinstance(tasks[6][2]["changed_when"], str)
+
+
+RELABEL_LINE = (
+    "Relabeled " + SERVE_RUNTIME
+    + " from system_u:object_r:var_lib_t:s0 to system_u:object_r:bin_t:s0"
+)
+
+
+@pytest.mark.parametrize(("stdout_lines", "stderr_lines", "expected"), [
+    ([RELABEL_LINE], [], True),
+    ([], [RELABEL_LINE], True),
+    ([], [], False),
+    (["noise"], [], False),
+])
+def test_service_relabel_reports_change(stdout_lines, stderr_lines, expected):
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    assert holds(tasks[6][2]["changed_when"], {
+        "worker_host_serve_relabel": {
+            "stdout_lines": stdout_lines,
+            "stderr_lines": stderr_lines,
+        }
+    }) is expected
+
+
+def test_service_runs_runtime_before_unit():
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    assert tasks[7][0] == "ansible.builtin.command"
+    assert tasks[7][1] == {"argv": SERVE_SERVICE_RUN_ARGV}
+    assert tasks[7][2].get("register") == "worker_host_serve_service_run"
+    assert tasks[7][2]["changed_when"] is False
+    assert tasks[7][2]["failed_when"] is False
+    assert "notify" not in tasks[7][2]
+    assert tasks[8][0] == "ansible.builtin.assert"
+    assert tasks[8][1]["fail_msg"] == SERVE_SERVICE_FAIL_MSG
+    install = next(
+        index for index, (module, arguments, _) in enumerate(tasks)
+        if module == "ansible.builtin.template"
+        and arguments["dest"] == "/etc/systemd/system/orca-worker.service"
+    )
+    assert install == 9
+
+
+@pytest.mark.parametrize(("rc", "stdout", "expected"), [
+    (0, "v24.22.3", True),
+    (203, "", False),
+    (0, "", False),
+    (1, "v24.22.3", False),
+])
+def test_service_runtime_run_check(rc, stdout, expected):
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    assert holds(tasks[8][1]["that"], {
+        "worker_host_serve_service_run": {"rc": rc, "stdout": stdout}
+    }) is expected
+
+
 def test_service_waits_after_pending_restart():
     tasks = list(tasks_of(TASKS / "service.yml"))
-    flush = tasks[8]
-    wait = tasks[9]
-    state = tasks[10]
+    flush = tasks[12]
+    wait = tasks[13]
+    state = tasks[14]
     assert flush[0] == "ansible.builtin.meta"
     assert flush[1] == "flush_handlers"
     assert wait[0] == "ansible.builtin.wait_for"
@@ -1497,16 +1634,20 @@ def test_service_waits_after_pending_restart():
 
 def test_service_check_changes_nothing():
     tasks = list(tasks_of(TASKS / "service.yml"))
-    for module, arguments, task in tasks[9:]:
+    for module, arguments, task in tasks[13:]:
         assert "notify" not in task, task.get("name")
     reads = [(module, arguments, task) for module, arguments, task in tasks
              if module in ("ansible.builtin.command", "ansible.builtin.shell")]
-    assert len(reads) == 2
+    assert len(reads) == 4
     assert {task.get("name") for _, _, task in reads} == {
         "Resolve the worker server runtime",
+        "Relabel the worker server runtime",
+        "Run the worker server runtime as a service",
         "Read the worker service state",
     }
-    assert all(task["changed_when"] is False for _, _, task in reads)
+    for _, _, task in reads:
+        if task.get("name") != "Relabel the worker server runtime":
+            assert task["changed_when"] is False
 
 
 def serve_line(runtime, entry):
@@ -1590,9 +1731,10 @@ def test_service_runtime_check_messages():
 
 
 def service_stay_up_assertion():
-    for assertion in asserts_of(TASKS / "service.yml"):
-        if "journalctl -u orca-worker" in str(assertion.get("fail_msg", "")):
-            return assertion
+    for module, arguments, task in tasks_of(TASKS / "service.yml"):
+        if task.get("name") == "Check the worker service stays running":
+            assert module == "ansible.builtin.assert"
+            return arguments
     pytest.fail("no worker service stay-up assertion in service.yml")
 
 
@@ -2410,6 +2552,20 @@ def test_docs_cover_server_runtime():
     for text in ("ORCA_SERVE_RUNTIME", "orcad-server.js", "127.0.0.1:6792", "waits for"):
         assert text in section, text
     assert "waits a few seconds" not in section
+
+
+def test_docs_cover_server_runtime_label():
+    section = docs_section()
+    for text in (
+        "bin_t",
+        "var_lib_t",
+        "203/EXEC",
+        "restorecon -R",
+        "systemd-run",
+        "policycoreutils-python-utils",
+        "orcad-artifacts/*/runtimes/*/bin",
+    ):
+        assert text in section, text
 
 
 def test_docs_cover_configure_and_live_check():
