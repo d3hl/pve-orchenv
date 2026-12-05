@@ -2448,6 +2448,94 @@ def test_verify_loopback_check_uses_sbin_ss():
     assert task["register"] == "verify_listeners"
 
 
+def _ss_line(address, pid, fd):
+    return (
+        f'LISTEN 0      511    {address} 0.0.0.0:* '
+        f'users:(("MainThread",pid={pid},fd={fd}))'
+    )
+
+
+LOOPBACK_SSHD = [
+    'LISTEN 0      128      0.0.0.0:22    0.0.0.0:* users:(("sshd",pid=1155,fd=7))',
+    'LISTEN 0      128         [::]:22       [::]:* users:(("sshd",pid=1155,fd=8))',
+]
+
+OWNER_OUTPUT = [
+    _ss_line("127.0.0.1:43207", 60137, 31),
+    _ss_line("127.0.0.1:6792 ", 60137, 34),
+] + LOOPBACK_SSHD
+
+VERIFY_LOOPBACK_CASES = [
+    pytest.param(OWNER_OUTPUT, False, id="owner_output"),
+    pytest.param(
+        [_ss_line("127.0.0.1:6792", 60137, 34)] + LOOPBACK_SSHD,
+        False,
+        id="only_6792",
+    ),
+    pytest.param(
+        [_ss_line("0.0.0.0:6792", 60137, 34)] + LOOPBACK_SSHD,
+        True,
+        id="any_6792",
+    ),
+    pytest.param(
+        [
+            _ss_line("127.0.0.1:6792", 60137, 34),
+            _ss_line("0.0.0.0:43207", 60137, 31),
+        ] + LOOPBACK_SSHD,
+        True,
+        id="extra_any_ipv4",
+    ),
+    pytest.param(
+        [
+            _ss_line("127.0.0.1:6792", 60137, 34),
+            'LISTEN 0      511    [::]:43207 [::]:* '
+            'users:(("MainThread",pid=60137,fd=35))',
+        ] + LOOPBACK_SSHD,
+        True,
+        id="extra_any_ipv6",
+    ),
+    pytest.param(
+        [_ss_line("127.0.0.1:43207", 60137, 31)] + LOOPBACK_SSHD,
+        True,
+        id="no_6792",
+    ),
+    pytest.param(LOOPBACK_SSHD, True, id="no_worker_line"),
+    pytest.param(
+        OWNER_OUTPUT + [_ss_line("0.0.0.0:8080", 6013, 5)],
+        False,
+        id="other_pid_prefix",
+    ),
+    pytest.param(
+        [
+            _ss_line("127.0.0.1:6792", 60137, 34),
+            _ss_line("127.0.0.1:6792", 60137, 40),
+        ] + LOOPBACK_SSHD,
+        True,
+        id="two_6792",
+    ),
+    pytest.param(
+        [_ss_line("127.0.0.1:67920", 60137, 34)] + LOOPBACK_SSHD,
+        True,
+        id="port_prefix",
+    ),
+]
+
+
+@pytest.mark.parametrize(("lines", "fails"), VERIFY_LOOPBACK_CASES)
+def test_verify_loopback_listener_rule(lines, fails):
+    _, _, task = verify_task_named("Check the service listens on loopback only")
+    variables = {
+        "verify_identity": {"stdout_lines": ["60137", "990", "990"]},
+        "verify_listeners": {"stdout_lines": lines},
+    }
+    assert holds(task["failed_when"], variables) is fails
+
+
+def test_verify_loopback_rule_matches_pid_with_comma():
+    _, _, task = verify_task_named("Check the service listens on loopback only")
+    assert "~ ','" in task["failed_when"]
+
+
 def test_verify_has_no_usr_bin_ss_or_getenforce():
     text = VERIFY_WORKER.read_text()
     assert "/usr/bin/ss" not in text
