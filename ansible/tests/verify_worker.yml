@@ -357,9 +357,11 @@
       register: verify_listeners
       changed_when: false
       failed_when: >-
-        (verify_listeners.stdout_lines | map('trim') | select('search', 'pid=' ~ (verify_identity.stdout_lines[0] | trim)) | list | length) != 1
-        or (verify_listeners.stdout_lines | map('trim') | select('search', 'pid=' ~ (verify_identity.stdout_lines[0] | trim)) | first)
-           is not search('127[.]0[.]0[.]1:6792')
+        (verify_listeners.stdout_lines | map('trim') | select('search', 'pid=' ~ (verify_identity.stdout_lines[0] | trim) ~ ',') | list | length) == 0
+        or (verify_listeners.stdout_lines | map('trim') | select('search', 'pid=' ~ (verify_identity.stdout_lines[0] | trim) ~ ',')
+            | reject('match', '^[^ ]+ +[^ ]+ +[^ ]+ +127[.]0[.]0[.]1:[0-9]+ ') | list | length) != 0
+        or (verify_listeners.stdout_lines | map('trim') | select('search', 'pid=' ~ (verify_identity.stdout_lines[0] | trim) ~ ',')
+            | select('match', '^[^ ]+ +[^ ]+ +[^ ]+ +127[.]0[.]0[.]1:6792 ') | list | length) != 1
 
     - name: Check IPv6 is disabled
       ansible.builtin.command:
