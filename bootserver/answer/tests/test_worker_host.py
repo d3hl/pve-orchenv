@@ -2433,12 +2433,25 @@ def test_verify_checks_selinux_before_and_after_reboot():
     assert names.index("Check SELinux is enforcing") < names.index("Reboot the worker host")
     module, arguments, task = verify_task_named("Check SELinux is enforcing")
     assert module == "ansible.builtin.command"
-    assert arguments["argv"] == ["/usr/bin/getenforce"]
+    assert arguments["argv"] == ["/usr/sbin/getenforce"]
     assert "Enforcing" in task["failed_when"]
     post = next(arguments for module, arguments, task in tasks
                 if task.get("name") == "Check the firewall and service after reboot")
-    assert "getenforce" in post
+    assert "/usr/sbin/getenforce" in post
     assert "Enforcing" in post
+
+
+def test_verify_loopback_check_uses_sbin_ss():
+    module, arguments, task = verify_task_named("Check the service listens on loopback only")
+    assert module == "ansible.builtin.command"
+    assert arguments["argv"] == ["/usr/sbin/ss", "-H", "-ltnp"]
+    assert task["register"] == "verify_listeners"
+
+
+def test_verify_has_no_usr_bin_ss_or_getenforce():
+    text = VERIFY_WORKER.read_text()
+    assert "/usr/bin/ss" not in text
+    assert "/usr/bin/getenforce" not in text
 
 
 def test_verify_runtime_files_are_not_group_or_other_writable():

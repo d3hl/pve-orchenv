@@ -351,7 +351,7 @@
     - name: Check the service listens on loopback only
       ansible.builtin.command:
         argv:
-          - /usr/bin/ss
+          - /usr/sbin/ss
           - -H
           - -ltnp
       register: verify_listeners
@@ -375,7 +375,7 @@
     - name: Check SELinux is enforcing
       ansible.builtin.command:
         argv:
-          - /usr/bin/getenforce
+          - /usr/sbin/getenforce
       register: verify_selinux
       changed_when: false
       failed_when: verify_selinux.stdout | trim != 'Enforcing'
@@ -491,5 +491,5 @@
         ss -H -ltnp | grep ':6792 ' | grep -q '127.0.0.1:6792'
         test "$(sysctl -n net.ipv6.conf.all.disable_ipv6)" = "1"
         test "$(sysctl -n net.ipv6.conf.default.disable_ipv6)" = "1"
-        test "$(/usr/bin/getenforce)" = "Enforcing"
+        test "$(/usr/sbin/getenforce)" = "Enforcing"
       changed_when: false
