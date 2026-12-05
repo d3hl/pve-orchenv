@@ -364,7 +364,7 @@ new privileges, and limits itself to 6G memory (5G high), 1024 tasks and 350% CP
 `MemoryDenyWriteExecute` is deliberately off because Node needs a JIT.
 
 `configure` first runs Orca's selection entry (`orcad-local-serve-selection-entry.js`) once
-as `worker`. That run unpacks the server runtime under
+as `worker`. That run unpacks the worker-owned server runtime under
 `/var/lib/orca-worker/orca-serve/orcad-artifacts/` and prints exactly one
 `ORCA_SERVE_RUNTIME` line naming that Node runtime and `orcad-server.js`. Configure refuses
 to install the unit unless the line appears once and both paths lie under that directory.
@@ -374,8 +374,11 @@ selection entry itself exits after unpacking, so it cannot be the service.
 The minimal AlmaLinux GenericCloud image ships none of Electron's shared libraries.
 `orca-ide` (Orca 1.4.281) is an Electron binary and links them even when it runs as Node
 (`ELECTRON_RUN_AS_NODE=1`), so the role installs them: `nspr`, `nss`, `gtk3` and the rest
-of its package list; the live check runs `ldd` against each runtime. Configure waits for
-that listener (up to 60 seconds) after any pending service restart, then fails unless
+of its package list. The live check in `verify_worker.yml` runs `ldd` only against
+the installed runtimes: `orca-ide`, `/opt/orca-worker/bin/node` and
+`/opt/orca-worker/bin/opencode`. It does not run `ldd` against the selected Node
+executable under `orcad-artifacts`. Configure waits for the listener (up to 60
+seconds) after any pending service restart, then fails unless
 `orca-worker` is active, running, has a main PID and has not restarted; the message tells
 the operator to read `journalctl -u orca-worker`.
 

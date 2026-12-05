@@ -1389,6 +1389,8 @@ SERVE_RESOLVE_ARGV = [
     "XDG_DATA_HOME=/var/lib/orca-worker/data",
     "XDG_CACHE_HOME=/var/lib/orca-worker/cache",
     "XDG_STATE_HOME=/var/lib/orca-worker/state",
+    "GIT_CONFIG_GLOBAL=/var/lib/orca-worker/config/git/config",
+    "PATH=/opt/orca-worker/bin:/usr/bin",
     "/opt/orca-worker/orca-{{ worker_host_orca_version }}/orca-ide",
     "/opt/orca-worker/orca-{{ worker_host_orca_version }}/resources/app.asar/out/main/orcad/orcad-local-serve-selection-entry.js",
     "--user-data",
