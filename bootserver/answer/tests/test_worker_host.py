@@ -1974,6 +1974,14 @@ def test_configure_play_targets_only_worker_host():
         assert "pve" not in str(task.get("groups", ""))
 
 
+def test_configure_play_forces_handlers():
+    plays = worker_plays()
+    play = plays[1]
+    assert play["name"] == "Configure the worker host"
+    assert play["force_handlers"] is True
+    assert "force_handlers" not in plays[0]
+
+
 # --- ansible/tests/verify_worker.yml ----------------------------------------
 
 

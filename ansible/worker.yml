@@ -55,5 +55,6 @@
   hosts: worker_host
   become: true
   gather_facts: true
+  force_handlers: true
   roles:
     - role: worker_host
