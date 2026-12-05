@@ -683,11 +683,30 @@ def test_firewalld_off_and_ruleset_validated():
                and arguments["dest"] == "/etc/sysconfig/nftables.conf")
     assert nft["validate"] == "/usr/sbin/nft -c -f %s"
     assert nft["owner"] == "root" and nft["group"] == "root" and nft["mode"] == "0600"
-    firewalld = next(arguments for module, arguments, _ in firewall
-                     if module == "ansible.builtin.systemd_service" and arguments["name"] == "firewalld")
-    assert firewalld["state"] == "stopped"
-    assert firewalld["enabled"] is False
-    assert firewalld["masked"] is True
+    firewalld = [(index, arguments, task) for index, (module, arguments, task) in enumerate(firewall)
+                 if module == "ansible.builtin.systemd_service" and arguments["name"] == "firewalld"]
+    assert len(firewalld) == 2
+    _, mask_arguments, mask_task = next(
+        (index, arguments, task) for index, arguments, task in firewalld if "masked" in arguments
+    )
+    assert mask_arguments == {"name": "firewalld", "masked": True}
+    assert "when" not in mask_task
+    stop_index, stop_arguments, stop_task = next(
+        (index, arguments, task) for index, arguments, task in firewalld if "masked" not in arguments
+    )
+    assert stop_arguments == {"name": "firewalld", "state": "stopped"}
+    facts = [index for index, (module, _, _) in enumerate(firewall)
+             if module == "ansible.builtin.service_facts"]
+    assert len(facts) == 1
+    assert facts[0] < stop_index
+    when = stop_task["when"]
+    assert holds(when, {"ansible_facts": {"services": {}}}) is False
+    assert holds(when, {"ansible_facts": {"services": {
+        "firewalld.service": {
+            "name": "firewalld.service", "state": "running", "status": "enabled",
+            "source": "systemd",
+        }
+    }}}) is True
     sysctl = next(task for module, arguments, task in firewall if module == "ansible.builtin.template"
                   and arguments["dest"] == "/etc/sysctl.d/90-worker-host.conf")
     assert sysctl["notify"] == "Apply sysctl"
