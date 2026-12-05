@@ -2222,6 +2222,31 @@ def test_docs_cover_configure_and_live_check():
     assert "WORKER_NAMESERVER" in section
 
 
+ADMIN_KEY_EXAMPLE = "~/.ssh/worker_admin_example"
+
+
+def test_docs_cover_admin_ssh_key():
+    section = docs_section()
+    for text in (
+        "--private-key",
+        "/etc/ssh/authorized_keys/admin",
+        "AuthorizedKeysFile /etc/ssh/authorized_keys/%u",
+        "WORKER_SSH_KEY",
+        "ssh-agent",
+        "ssh-add " + ADMIN_KEY_EXAMPLE,
+        "cloud-init",
+    ):
+        assert text in section, text
+    commands = [
+        block
+        for block in re.findall(r"```sh\n(.*?)```", section, re.S)
+        if "worker_action=configure" in block or "ansible/tests/verify_worker.yml" in block
+    ]
+    assert len(commands) == 2
+    for block in commands:
+        assert "--private-key " + ADMIN_KEY_EXAMPLE in block
+
+
 def test_docs_cover_worker_runtime_config():
     section = docs_section()
     for text in (

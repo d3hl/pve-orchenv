@@ -278,8 +278,23 @@ only from `WORKER_COORDINATOR_IPV4`; `configure` connects as `admin` and reads n
 
 ```sh
 ANSIBLE_CONFIG=ansible/ansible.cfg \
-  ansible-playbook ansible/worker.yml -i localhost, -e worker_action=configure
+  ansible-playbook ansible/worker.yml -i localhost, -e worker_action=configure \
+  --private-key ~/.ssh/worker_admin_example
 ```
+
+`configure` and `ansible/tests/verify_worker.yml` log in as `admin` with the private key
+that matches `WORKER_SSH_KEY`. Pass it with `--private-key` as shown (the path is a
+fictional example), or load it into a running ssh-agent first (`ssh-add ~/.ssh/worker_admin_example`)
+and leave `--private-key` out. SSH offers only its default key names (such as
+`~/.ssh/id_ed25519`) on its own, so a key under another name with no agent fails at
+Gathering Facts with `Permission denied (publickey)`.
+
+The first `configure` run logs in with the key cloud-init installed from `WORKER_SSH_KEY`.
+From then on the role's sshd drop-in sets `AuthorizedKeysFile /etc/ssh/authorized_keys/%u`,
+so sshd reads `admin`'s keys only from `/etc/ssh/authorized_keys/admin`, which the role
+writes from `WORKER_SSH_KEY`. A key added any other way, for example by cloud-init to
+`~admin/.ssh/authorized_keys`, no longer logs in; change `WORKER_SSH_KEY` and rerun
+configure to replace the admin key.
 
 The role `worker_host` reads these additional keys from the same gitignored
 `config/worker.env`. `WORKER_NAMESERVER` is the only resolver the worker may use, because
@@ -424,11 +439,12 @@ when the service is not running with a main PID, and when `ldd` reports a missin
 for `orca-ide`, `node` or `opencode`. It rejects capabilities,
 system or context writes, LAN reachability, wrong resource
 limits, a non-loopback listener, enabled IPv6 and a failed reboot, and it checks that the
-worker runs OpenCode 2.1.4, reads the pinned model and reports the worker git identity:
+worker runs OpenCode 2.1.4, reads the pinned model and reports the worker git identity.
+It uses the same admin key as `configure`:
 
 ```sh
 ANSIBLE_CONFIG=ansible/ansible.cfg \
-  ansible-playbook ansible/tests/verify_worker.yml
+  ansible-playbook ansible/tests/verify_worker.yml --private-key ~/.ssh/worker_admin_example
 ```
 
 Updates are a deliberate operator run of `worker_action=configure` with new pinned versions
