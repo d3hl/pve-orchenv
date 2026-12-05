@@ -360,17 +360,24 @@ goes into this repository, the role or its templates.
 
 `orca-worker.service` runs as `worker:worker` with all settings in the unit file. It
 requires `nftables.service`, writes only `/var/lib/orca-worker`, drops all capabilities and
-new privileges, and limits itself to 6G memory (5G high), 1024 tasks and 350% CPU. The
-documented Orca server entry point listens on `127.0.0.1:6792`; `verify_worker.yml` proves
-that listener rather than assuming it. `MemoryDenyWriteExecute` is deliberately off
-because Node needs a JIT.
+new privileges, and limits itself to 6G memory (5G high), 1024 tasks and 350% CPU.
+`MemoryDenyWriteExecute` is deliberately off because Node needs a JIT.
+
+`configure` first runs Orca's selection entry (`orcad-local-serve-selection-entry.js`) once
+as `worker`. That run unpacks the server runtime under
+`/var/lib/orca-worker/orca-serve/orcad-artifacts/` and prints exactly one
+`ORCA_SERVE_RUNTIME` line naming that Node runtime and `orcad-server.js`. Configure refuses
+to install the unit unless the line appears once and both paths lie under that directory.
+The unit then runs that Node runtime with `orcad-server.js` on `127.0.0.1:6792`; the
+selection entry itself exits after unpacking, so it cannot be the service.
 
 The minimal AlmaLinux GenericCloud image ships none of Electron's shared libraries.
 `orca-ide` (Orca 1.4.281) is an Electron binary and links them even when it runs as Node
 (`ELECTRON_RUN_AS_NODE=1`), so the role installs them: `nspr`, `nss`, `gtk3` and the rest
-of its package list. Configure waits a few seconds after any pending service restart, then
-fails unless `orca-worker` is active, running, has a main PID and has not restarted; the
-message tells the operator to read `journalctl -u orca-worker`.
+of its package list; the live check runs `ldd` against each runtime. Configure waits for
+that listener (up to 60 seconds) after any pending service restart, then fails unless
+`orca-worker` is active, running, has a main PID and has not restarted; the message tells
+the operator to read `journalctl -u orca-worker`.
 
 ### Firewall
 

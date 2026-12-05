@@ -1,4 +1,56 @@
 ---
+- name: Resolve the worker server runtime
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/runuser
+      - -u
+      - worker
+      - --
+      - /usr/bin/env
+      - ELECTRON_RUN_AS_NODE=1
+      - HOME=/var/lib/orca-worker
+      - XDG_CONFIG_HOME=/var/lib/orca-worker/config
+      - XDG_DATA_HOME=/var/lib/orca-worker/data
+      - XDG_CACHE_HOME=/var/lib/orca-worker/cache
+      - XDG_STATE_HOME=/var/lib/orca-worker/state
+      - /opt/orca-worker/orca-{{ worker_host_orca_version }}/orca-ide
+      - /opt/orca-worker/orca-{{ worker_host_orca_version }}/resources/app.asar/out/main/orcad/orcad-local-serve-selection-entry.js
+      - --user-data
+      - /var/lib/orca-worker/orca-serve
+      - --app-root
+      - /opt/orca-worker/orca-{{ worker_host_orca_version }}/resources/app.asar
+    chdir: /var/lib/orca-worker
+  register: worker_host_serve_selection
+  changed_when: false
+
+- name: Select the worker server runtime line
+  ansible.builtin.set_fact:
+    worker_host_serve_lines: "{{ worker_host_serve_selection.stdout_lines | select('match', '^ORCA_SERVE_RUNTIME ') | list }}"
+
+- name: Check the selection entry printed one runtime line
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_lines | length == 1
+    fail_msg: "the Orca selection entry did not print exactly one ORCA_SERVE_RUNTIME line; orca-worker.service was not installed"
+    quiet: true
+
+- name: Read the worker server runtime paths
+  ansible.builtin.set_fact:
+    worker_host_serve_runtime: "{{ (worker_host_serve_lines[0] | regex_replace('^ORCA_SERVE_RUNTIME ', '') | from_json).get('runtime', '') }}"
+    worker_host_serve_entry: "{{ (worker_host_serve_lines[0] | regex_replace('^ORCA_SERVE_RUNTIME ', '') | from_json).get('entry', '') }}"
+
+- name: Check the worker server runtime paths
+  ansible.builtin.assert:
+    that:
+      - "worker_host_serve_runtime is string"
+      - "worker_host_serve_runtime is match('^/var/lib/orca-worker/orca-serve/orcad-artifacts/[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$')"
+      - "worker_host_serve_runtime is not search('(^|/)[.][.]?(/|$)')"
+      - "worker_host_serve_entry is string"
+      - "worker_host_serve_entry is match('^/var/lib/orca-worker/orca-serve/orcad-artifacts/[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$')"
+      - "worker_host_serve_entry is not search('(^|/)[.][.]?(/|$)')"
+    fail_msg: "the Orca server runtime or entry is not under /var/lib/orca-worker/orca-serve/orcad-artifacts/; orca-worker.service was not installed"
+    quiet: true
+
 - name: Install the worker service unit
   ansible.builtin.template:
     src: orca-worker.service.j2
@@ -21,9 +73,11 @@
 - name: Run any pending worker service restart
   ansible.builtin.meta: flush_handlers
 
-- name: Give the worker service time to settle
-  ansible.builtin.pause:
-    seconds: 5
+- name: Wait for the worker server listener
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ worker_host_port }}"
+    timeout: 60
 
 - name: Read the worker service state
   ansible.builtin.command:

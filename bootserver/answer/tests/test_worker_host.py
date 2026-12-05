@@ -37,6 +37,12 @@ WORKER_PLAYBOOK = ANSIBLE / "worker.yml"
 VERIFY_WORKER = ANSIBLE / "tests" / "verify_worker.yml"
 DOCS = REPO / "docs" / "worker-vm.md"
 
+SERVE_ARTIFACTS = "/var/lib/orca-worker/orca-serve/orcad-artifacts/"
+SERVE_RUNTIME = (
+    SERVE_ARTIFACTS + "linux-x64-glibc/0.1.0+ee1de0ca9616/runtimes/node-a7ec1b37/bin/node"
+)
+SERVE_ENTRY = SERVE_ARTIFACTS + "linux-x64-glibc/0.1.0+ee1de0ca9616/orcad-server.js"
+
 CLOUD_INIT_SUDOERS = (
     "# Created by cloud-init v. 24.4 on Wed, 03 Dec 2026 09:00:00 +0000\n"
     "\n"
@@ -248,6 +254,16 @@ def render_text(text, variables=None):
 
 def render(template_name, variables=None):
     return render_text((TEMPLATES / template_name).read_text(), variables)
+
+
+def render_unit():
+    return render(
+        "orca-worker.service.j2",
+        {
+            "worker_host_serve_runtime": SERVE_RUNTIME,
+            "worker_host_serve_entry": SERVE_ENTRY,
+        },
+    )
 
 
 def render_value(value, variables=None):
@@ -1291,7 +1307,7 @@ def hardening_problems(text):
 
 
 def test_service_hardening_settings():
-    assert hardening_problems(render("orca-worker.service.j2")) == []
+    assert hardening_problems(render_unit()) == []
 
 
 @pytest.mark.parametrize("old,new", [
@@ -1300,39 +1316,39 @@ def test_service_hardening_settings():
     ("AmbientCapabilities=\n", "AmbientCapabilities=CAP_SYS_ADMIN\n"),
 ])
 def test_altered_hardening_unit_is_rejected(old, new):
-    text = render("orca-worker.service.j2")
+    text = render_unit()
     assert old in text
     altered = text.replace(old, new, 1)
     assert hardening_problems(altered)
 
 
 def test_service_runs_as_worker():
-    sections = unit_sections(render("orca-worker.service.j2"))
+    sections = unit_sections(render_unit())
     assert unit_values(sections, "Service", "User") == ["worker"]
     assert unit_values(sections, "Service", "Group") == ["worker"]
     assert unit_values(sections, "Service", "WorkingDirectory") == ["/var/lib/orca-worker"]
 
 
 def test_service_writes_only_state_dir():
-    sections = unit_sections(render("orca-worker.service.j2"))
+    sections = unit_sections(render_unit())
     assert unit_values(sections, "Service", "ProtectSystem") == ["strict"]
     assert unit_values(sections, "Service", "ProtectHome") == ["yes"]
     assert unit_values(sections, "Service", "ReadWritePaths") == ["/var/lib/orca-worker"]
 
 
 def test_no_memory_deny_write_execute():
-    assert "MemoryDenyWriteExecute" not in render("orca-worker.service.j2")
+    assert "MemoryDenyWriteExecute" not in render_unit()
 
 
 def test_no_privileged_exec_prefixes():
-    sections = unit_sections(render("orca-worker.service.j2"))
+    sections = unit_sections(render_unit())
     for key, value in sections["Service"]:
         if key.startswith(("ExecStart", "ExecStop")):
             assert not value.startswith(("+", "!", "@"))
 
 
 def test_service_requires_and_follows_nftables():
-    sections = unit_sections(render("orca-worker.service.j2"))
+    sections = unit_sections(render_unit())
     assert unit_values(sections, "Unit", "Requires") == ["nftables.service"]
     after = unit_values(sections, "Unit", "After")[0].split()
     assert after.index("nftables.service") < after.index("network-online.target")
@@ -1361,12 +1377,37 @@ def test_firewall_loaded_before_service():
     assert service["enabled"] is True and service["state"] == "started"
 
 
+SERVE_RESOLVE_ARGV = [
+    "/usr/sbin/runuser",
+    "-u",
+    "worker",
+    "--",
+    "/usr/bin/env",
+    "ELECTRON_RUN_AS_NODE=1",
+    "HOME=/var/lib/orca-worker",
+    "XDG_CONFIG_HOME=/var/lib/orca-worker/config",
+    "XDG_DATA_HOME=/var/lib/orca-worker/data",
+    "XDG_CACHE_HOME=/var/lib/orca-worker/cache",
+    "XDG_STATE_HOME=/var/lib/orca-worker/state",
+    "/opt/orca-worker/orca-{{ worker_host_orca_version }}/orca-ide",
+    "/opt/orca-worker/orca-{{ worker_host_orca_version }}/resources/app.asar/out/main/orcad/orcad-local-serve-selection-entry.js",
+    "--user-data",
+    "/var/lib/orca-worker/orca-serve",
+    "--app-root",
+    "/opt/orca-worker/orca-{{ worker_host_orca_version }}/resources/app.asar",
+]
+
 SERVICE_TASKS = [
+    "Resolve the worker server runtime",
+    "Select the worker server runtime line",
+    "Check the selection entry printed one runtime line",
+    "Read the worker server runtime paths",
+    "Check the worker server runtime paths",
     "Install the worker service unit",
     "Reload systemd",
     "Enable and start the worker service",
     "Run any pending worker service restart",
-    "Give the worker service time to settle",
+    "Wait for the worker server listener",
     "Read the worker service state",
     "Check the worker service stays running",
 ]
@@ -1385,36 +1426,165 @@ SERVICE_FAIL_MSG = (
     "orca-worker did not stay running after start; read journalctl -u orca-worker"
 )
 
+SERVE_LINE_FAIL_MSG = (
+    "the Orca selection entry did not print exactly one ORCA_SERVE_RUNTIME line; "
+    "orca-worker.service was not installed"
+)
+SERVE_PATH_FAIL_MSG = (
+    "the Orca server runtime or entry is not under "
+    "/var/lib/orca-worker/orca-serve/orcad-artifacts/; "
+    "orca-worker.service was not installed"
+)
+
+
+def test_service_execstart_runs_server():
+    unit = render_unit()
+    assert unit_values(unit_sections(unit), "Service", "ExecStart") == [
+        f"{SERVE_RUNTIME} {SERVE_ENTRY} --bind 127.0.0.1 --port 6792 "
+        "--pairing-address 127.0.0.1"
+    ]
+    assert "selection-entry" not in unit
+
 
 def test_service_tasks_in_order():
     names = [task.get("name") for _, _, task in tasks_of(TASKS / "service.yml")]
     assert names == SERVICE_TASKS
 
 
+def test_service_resolves_runtime_first():
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    module, arguments, task = tasks[0]
+    assert module == "ansible.builtin.command"
+    assert arguments == {"argv": SERVE_RESOLVE_ARGV, "chdir": "/var/lib/orca-worker"}
+    assert task.get("register") == "worker_host_serve_selection"
+    assert task["changed_when"] is False
+    assert "notify" not in task
+    assert [module for module, _, _ in tasks[1:5]] == [
+        "ansible.builtin.set_fact",
+        "ansible.builtin.assert",
+        "ansible.builtin.set_fact",
+        "ansible.builtin.assert",
+    ]
+    install = next(
+        index for index, (module, arguments, _) in enumerate(tasks)
+        if module == "ansible.builtin.template"
+        and arguments["dest"] == "/etc/systemd/system/orca-worker.service"
+    )
+    assert install > 4
+
+
 def test_service_waits_after_pending_restart():
     tasks = list(tasks_of(TASKS / "service.yml"))
-    flush = tasks[3]
-    pause = tasks[4]
-    state = tasks[5]
+    flush = tasks[8]
+    wait = tasks[9]
+    state = tasks[10]
     assert flush[0] == "ansible.builtin.meta"
     assert flush[1] == "flush_handlers"
-    assert pause[0] == "ansible.builtin.pause"
-    assert pause[1] == {"seconds": 5}
+    assert wait[0] == "ansible.builtin.wait_for"
+    assert wait[1] == {
+        "host": "127.0.0.1",
+        "port": "{{ worker_host_port }}",
+        "timeout": 60,
+    }
     assert state[0] == "ansible.builtin.command"
     assert state[1]["argv"] == SERVICE_STATE_ARGV
     assert state[2].get("register") == "worker_host_service_state"
     assert state[2]["changed_when"] is False
+    assert not any(module == "ansible.builtin.pause" for module, _, _ in tasks)
 
 
 def test_service_check_changes_nothing():
     tasks = list(tasks_of(TASKS / "service.yml"))
-    for module, arguments, task in tasks[3:]:
+    for module, arguments, task in tasks[9:]:
         assert "notify" not in task, task.get("name")
     reads = [(module, arguments, task) for module, arguments, task in tasks
              if module in ("ansible.builtin.command", "ansible.builtin.shell")]
-    assert len(reads) == 1
-    assert reads[0][2]["name"] == "Read the worker service state"
-    assert reads[0][2]["changed_when"] is False
+    assert len(reads) == 2
+    assert {task.get("name") for _, _, task in reads} == {
+        "Resolve the worker server runtime",
+        "Read the worker service state",
+    }
+    assert all(task["changed_when"] is False for _, _, task in reads)
+
+
+def serve_line(runtime, entry):
+    return "ORCA_SERVE_RUNTIME " + json.dumps(
+        {"kind": "orcad", "runtime": runtime, "entry": entry, "version": "0.1.0"}
+    )
+
+
+def serve_paths(stdout):
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    variables = {"worker_host_serve_selection": {"stdout_lines": stdout.splitlines()}}
+    variables["worker_host_serve_lines"] = render_value(
+        tasks[1][1]["worker_host_serve_lines"], variables
+    )
+    if not holds(tasks[2][1]["that"], variables):
+        return None
+    for key, value in tasks[3][1].items():
+        try:
+            variables[key] = render_value(value, variables)
+        except AnsibleError:
+            return None
+    if not holds(tasks[4][1]["that"], variables):
+        return None
+    return variables["worker_host_serve_runtime"], variables["worker_host_serve_entry"]
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        pytest.param(
+            "noise\n" + serve_line(SERVE_RUNTIME, SERVE_ENTRY),
+            (SERVE_RUNTIME, SERVE_ENTRY),
+            id="valid-line",
+        ),
+        pytest.param("noise\n", None, id="missing-line"),
+        pytest.param(
+            serve_line(SERVE_RUNTIME, SERVE_ENTRY)
+            + "\n"
+            + serve_line(SERVE_RUNTIME, SERVE_ENTRY),
+            None,
+            id="duplicate-line",
+        ),
+        pytest.param(
+            serve_line("/opt/orca-worker/node", SERVE_ENTRY), None, id="outside-runtime"
+        ),
+        pytest.param(
+            serve_line(SERVE_ARTIFACTS + "../../x/node", SERVE_ENTRY),
+            None,
+            id="traversal-runtime",
+        ),
+        pytest.param(
+            serve_line("var/lib/orca-worker/orca-serve/orcad-artifacts/x", SERVE_ENTRY),
+            None,
+            id="relative-runtime",
+        ),
+        pytest.param(
+            serve_line(SERVE_RUNTIME, "/tmp/orcad-server.js"), None, id="outside-entry"
+        ),
+        pytest.param(
+            serve_line(SERVE_ARTIFACTS + "with space/node", SERVE_ENTRY),
+            None,
+            id="space-in-runtime",
+        ),
+        pytest.param(
+            'ORCA_SERVE_RUNTIME {"kind": "electron", "reason": "x"}',
+            None,
+            id="electron-fallback",
+        ),
+    ],
+)
+def test_service_runtime_path_checks(stdout, expected):
+    assert serve_paths(stdout) == expected
+
+
+def test_service_runtime_check_messages():
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    assert tasks[2][1]["fail_msg"] == SERVE_LINE_FAIL_MSG
+    assert tasks[4][1]["fail_msg"] == SERVE_PATH_FAIL_MSG
+    assert "journalctl" not in tasks[2][1]["fail_msg"]
+    assert "journalctl" not in tasks[4][1]["fail_msg"]
 
 
 def service_stay_up_assertion():
@@ -1505,8 +1675,11 @@ def test_every_notify_has_a_handler():
 
 def test_second_render_is_identical():
     for template in sorted(TEMPLATES.glob("*")):
-        first = render(template.name)
-        second = render(template.name)
+        if template.name == "orca-worker.service.j2":
+            first, second = render_unit(), render_unit()
+        else:
+            first = render(template.name)
+            second = render(template.name)
         assert first == second
         assert "ansible_managed" not in first
         assert not re.search(r"\b\d{4}-\d{2}-\d{2}\b", first)
@@ -2062,7 +2235,7 @@ def test_verify_runtime_files_are_not_group_or_other_writable():
 
 
 def test_verify_runtime_config_checks():
-    sections = unit_sections(render("orca-worker.service.j2"))
+    sections = unit_sections(render_unit())
     environment = unit_values(sections, "Service", "Environment")
     keys = (
         "HOME",
@@ -2228,6 +2401,13 @@ def test_docs_cover_electron_libraries_and_stay_up_checks():
         "ldd",
     ):
         assert text in section, text
+
+
+def test_docs_cover_server_runtime():
+    section = docs_section()
+    for text in ("ORCA_SERVE_RUNTIME", "orcad-server.js", "127.0.0.1:6792", "waits for"):
+        assert text in section, text
+    assert "waits a few seconds" not in section
 
 
 def test_docs_cover_configure_and_live_check():
