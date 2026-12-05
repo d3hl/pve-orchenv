@@ -1424,6 +1424,20 @@ SERVE_BIN_FCONTEXT = (
     "/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?"
 )
 
+WORKER_RUNTIME = (
+    "/var/lib/orca-worker/orca-serve/orcad-artifacts/linux-x64-glibc/runtimes/"
+    "node-a7ec1b37/bin/node"
+)
+FCONTEXT_LIST_ARGV = ["/usr/sbin/semanage", "fcontext", "--list", "--locallist"]
+FCONTEXT_ADD_ARGV = [
+    "/usr/sbin/semanage",
+    "fcontext",
+    "--add",
+    "--type",
+    "bin_t",
+    SERVE_BIN_FCONTEXT,
+]
+
 SERVE_RELABEL_ARGV = [
     "/usr/sbin/restorecon",
     "-R",
@@ -1455,6 +1469,7 @@ SERVICE_TASKS = [
     "Check the selection entry printed one runtime line",
     "Read the worker server runtime paths",
     "Check the worker server runtime paths",
+    "Read the local SELinux file context rules",
     "Label the worker server runtime bin_t",
     "Relabel the worker server runtime",
     "Run the worker server runtime as a service",
@@ -1529,34 +1544,101 @@ def test_service_resolves_runtime_first():
     assert install > 4
 
 
+@pytest.mark.parametrize(("path", "matches"), [
+    (WORKER_RUNTIME, True),
+    (WORKER_RUNTIME.removesuffix("/node"), True),
+    (SERVE_ARTIFACTS + "linux-x64-glibc/orcad-server.js", False),
+    (
+        SERVE_ARTIFACTS
+        + "linux-x64-glibc/runtimes/node-a7ec1b37/lib/node_modules/npm/bin/npm-cli.js",
+        False,
+    ),
+    (SERVE_ARTIFACTS + "linux-x64-glibc", False),
+    (
+        SERVE_ARTIFACTS
+        + "linux-x64-glibc/runtimes/node-a7ec1b37/bin.bak/node",
+        False,
+    ),
+    ("/var/lib/orca-worker/home/.bashrc", False),
+])
+def test_bin_fcontext_matches_only_runtime_bin(path, matches):
+    assert bool(re.fullmatch(SERVE_BIN_FCONTEXT, path)) is matches
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    assert tasks[6][1]["argv"][-1] == SERVE_BIN_FCONTEXT
+
+
 def test_service_labels_runtime_bin_t():
     tasks = list(tasks_of(TASKS / "service.yml"))
-    assert tasks[5][0] == "community.general.sefcontext"
-    assert tasks[5][1] == {
-        "target": SERVE_BIN_FCONTEXT,
-        "setype": "bin_t",
-        "state": "present",
-    }
-    assert "notify" not in tasks[5][2]
-    fcontexts = [
-        (path, arguments, task)
-        for path, module, arguments, task in role_tasks()
-        if module == "community.general.sefcontext"
-    ]
-    assert len(fcontexts) == 1
+    read, add = tasks[5], tasks[6]
+    assert read[0] == "ansible.builtin.command"
+    assert read[1] == {"argv": FCONTEXT_LIST_ARGV}
+    assert read[2]["name"] == "Read the local SELinux file context rules"
+    assert read[2].get("register") == "worker_host_local_fcontexts"
+    assert read[2]["changed_when"] is False
+    for key in ("notify", "when", "failed_when"):
+        assert key not in read[2]
+    assert add[0] == "ansible.builtin.command"
+    assert add[1] == {"argv": FCONTEXT_ADD_ARGV}
+    assert add[2]["name"] == "Label the worker server runtime bin_t"
+    assert add[2]["changed_when"] is True
+    assert "notify" not in add[2]
+    assert "failed_when" not in add[2]
+    assert isinstance(add[2]["when"], str)
+    for path, module, arguments, task in role_tasks():
+        assert not module.startswith("community."), (path, task.get("name"))
     for path in TASKS.glob("*.yml"):
         text = path.read_text()
         for forbidden in ("setenforce", "chcon", "semodule", "semanage permissive"):
             assert forbidden not in text, (path, forbidden)
 
 
+FCONTEXT_LOCAL_HEADER = ["SELinux Local fcontext Entries", ""]
+
+
+@pytest.mark.parametrize(("stdout_lines", "expected_add"), [
+    ([], True),
+    (FCONTEXT_LOCAL_HEADER, True),
+    (
+        FCONTEXT_LOCAL_HEADER
+        + [SERVE_BIN_FCONTEXT + "    all files    system_u:object_r:bin_t:s0"],
+        False,
+    ),
+    (
+        FCONTEXT_LOCAL_HEADER
+        + ["/opt/other(/.*)?    all files    system_u:object_r:bin_t:s0"],
+        True,
+    ),
+    (
+        FCONTEXT_LOCAL_HEADER
+        + [SERVE_BIN_FCONTEXT + "    all files    system_u:object_r:var_lib_t:s0"],
+        True,
+    ),
+    (
+        FCONTEXT_LOCAL_HEADER
+        + [SERVE_BIN_FCONTEXT, "all files    system_u:object_r:bin_t:s0"],
+        True,
+    ),
+    (
+        FCONTEXT_LOCAL_HEADER
+        + [SERVE_BIN_FCONTEXT + "x    all files    system_u:object_r:bin_t:s0"],
+        True,
+    ),
+])
+def test_bin_fcontext_added_only_when_missing(stdout_lines, expected_add):
+    tasks = list(tasks_of(TASKS / "service.yml"))
+    assert holds(
+        tasks[6][2]["when"],
+        {"worker_host_local_fcontexts": {"stdout_lines": stdout_lines}},
+    ) is expected_add
+
+
 def test_service_relabels_after_selection():
     tasks = list(tasks_of(TASKS / "service.yml"))
-    assert tasks[6][0] == "ansible.builtin.command"
-    assert tasks[6][1] == {"argv": SERVE_RELABEL_ARGV}
-    assert tasks[6][2].get("register") == "worker_host_serve_relabel"
-    assert "notify" not in tasks[6][2]
-    assert isinstance(tasks[6][2]["changed_when"], str)
+    assert tasks[7][0] == "ansible.builtin.command"
+    assert tasks[7][1] == {"argv": SERVE_RELABEL_ARGV}
+    assert tasks[7][2].get("register") == "worker_host_serve_relabel"
+    assert "notify" not in tasks[7][2]
+    assert isinstance(tasks[7][2]["changed_when"], str)
 
 
 RELABEL_LINE = (
@@ -1573,7 +1655,7 @@ RELABEL_LINE = (
 ])
 def test_service_relabel_reports_change(stdout_lines, stderr_lines, expected):
     tasks = list(tasks_of(TASKS / "service.yml"))
-    assert holds(tasks[6][2]["changed_when"], {
+    assert holds(tasks[7][2]["changed_when"], {
         "worker_host_serve_relabel": {
             "stdout_lines": stdout_lines,
             "stderr_lines": stderr_lines,
@@ -1583,20 +1665,20 @@ def test_service_relabel_reports_change(stdout_lines, stderr_lines, expected):
 
 def test_service_runs_runtime_before_unit():
     tasks = list(tasks_of(TASKS / "service.yml"))
-    assert tasks[7][0] == "ansible.builtin.command"
-    assert tasks[7][1] == {"argv": SERVE_SERVICE_RUN_ARGV}
-    assert tasks[7][2].get("register") == "worker_host_serve_service_run"
-    assert tasks[7][2]["changed_when"] is False
-    assert tasks[7][2]["failed_when"] is False
-    assert "notify" not in tasks[7][2]
-    assert tasks[8][0] == "ansible.builtin.assert"
-    assert tasks[8][1]["fail_msg"] == SERVE_SERVICE_FAIL_MSG
+    assert tasks[8][0] == "ansible.builtin.command"
+    assert tasks[8][1] == {"argv": SERVE_SERVICE_RUN_ARGV}
+    assert tasks[8][2].get("register") == "worker_host_serve_service_run"
+    assert tasks[8][2]["changed_when"] is False
+    assert tasks[8][2]["failed_when"] is False
+    assert "notify" not in tasks[8][2]
+    assert tasks[9][0] == "ansible.builtin.assert"
+    assert tasks[9][1]["fail_msg"] == SERVE_SERVICE_FAIL_MSG
     install = next(
         index for index, (module, arguments, _) in enumerate(tasks)
         if module == "ansible.builtin.template"
         and arguments["dest"] == "/etc/systemd/system/orca-worker.service"
     )
-    assert install == 9
+    assert install == 10
 
 
 @pytest.mark.parametrize(("rc", "stdout", "expected"), [
@@ -1607,16 +1689,16 @@ def test_service_runs_runtime_before_unit():
 ])
 def test_service_runtime_run_check(rc, stdout, expected):
     tasks = list(tasks_of(TASKS / "service.yml"))
-    assert holds(tasks[8][1]["that"], {
+    assert holds(tasks[9][1]["that"], {
         "worker_host_serve_service_run": {"rc": rc, "stdout": stdout}
     }) is expected
 
 
 def test_service_waits_after_pending_restart():
     tasks = list(tasks_of(TASKS / "service.yml"))
-    flush = tasks[12]
-    wait = tasks[13]
-    state = tasks[14]
+    flush = tasks[13]
+    wait = tasks[14]
+    state = tasks[15]
     assert flush[0] == "ansible.builtin.meta"
     assert flush[1] == "flush_handlers"
     assert wait[0] == "ansible.builtin.wait_for"
@@ -1634,19 +1716,24 @@ def test_service_waits_after_pending_restart():
 
 def test_service_check_changes_nothing():
     tasks = list(tasks_of(TASKS / "service.yml"))
-    for module, arguments, task in tasks[13:]:
+    for module, arguments, task in tasks[14:]:
         assert "notify" not in task, task.get("name")
     reads = [(module, arguments, task) for module, arguments, task in tasks
              if module in ("ansible.builtin.command", "ansible.builtin.shell")]
-    assert len(reads) == 4
+    assert len(reads) == 6
     assert {task.get("name") for _, _, task in reads} == {
         "Resolve the worker server runtime",
+        "Read the local SELinux file context rules",
+        "Label the worker server runtime bin_t",
         "Relabel the worker server runtime",
         "Run the worker server runtime as a service",
         "Read the worker service state",
     }
     for _, _, task in reads:
-        if task.get("name") != "Relabel the worker server runtime":
+        if task.get("name") not in (
+            "Label the worker server runtime bin_t",
+            "Relabel the worker server runtime",
+        ):
             assert task["changed_when"] is False
 
 

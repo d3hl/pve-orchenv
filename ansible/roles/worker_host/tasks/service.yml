@@ -53,12 +53,31 @@
     fail_msg: "the Orca server runtime or entry is not under /var/lib/orca-worker/orca-serve/orcad-artifacts/; orca-worker.service was not installed"
     quiet: true
 
-# systemd services may not execute var_lib_t files.
+# systemd services may not execute var_lib_t files; label only the runtime bin folders bin_t.
+- name: Read the local SELinux file context rules
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/semanage
+      - fcontext
+      - --list
+      - --locallist
+  register: worker_host_local_fcontexts
+  changed_when: false
+
 - name: Label the worker server runtime bin_t
-  community.general.sefcontext:
-    target: '/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?'
-    setype: bin_t
-    state: present
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/semanage
+      - fcontext
+      - --add
+      - --type
+      - bin_t
+      - /var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?
+  when: >-
+    worker_host_local_fcontexts.stdout_lines
+    | select('match', '^' ~ ('/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?' | regex_escape) ~ '\s.*:bin_t:')
+    | list | length == 0
+  changed_when: true
 
 - name: Relabel the worker server runtime
   ansible.builtin.command:

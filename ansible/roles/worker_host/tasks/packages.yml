@@ -41,7 +41,7 @@
       - pango
     state: present
 
-# community.general.sefcontext needs the SELinux file context tools.
+# semanage (policycoreutils-python-utils, with python3-libsemanage) manages the persistent file context rule.
 - name: Install the SELinux file context tools
   ansible.builtin.dnf:
     name:
