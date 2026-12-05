@@ -2669,6 +2669,17 @@ def test_verify_reboots_then_rechecks():
     assert recheck == len(names) - 1
 
 
+def test_verify_waits_for_service_port_after_reboot():
+    tasks = verify_tasks()
+    names = [task.get("name") for _, _, task in tasks]
+    wait = names.index("Wait for the worker service port after reboot")
+    assert names[wait - 1] == "Reboot the worker host"
+    assert names[wait + 1] == "Check the firewall and service after reboot"
+    module, arguments, _ = tasks[wait]
+    assert module == "ansible.builtin.wait_for"
+    assert arguments == {"host": "127.0.0.1", "port": "{{ worker_host_port }}", "timeout": 120}
+
+
 def test_verify_checks_run_inside_the_service():
     write_checks = {
         "Check the worker cannot write system paths",
