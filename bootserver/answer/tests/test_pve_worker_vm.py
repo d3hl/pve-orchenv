@@ -1387,6 +1387,44 @@ def test_supported_token_ids_are_accepted(fake, certs, token_id):
     assert api.token_id == token_id
 
 
+# --- CA file ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ca_file", ["", "   "], ids=["empty", "whitespace"])
+def test_blank_ca_file_is_refused_before_any_connection(fake, certs, capsys, monkeypatch, ca_file):
+    # With SSL_CERT_FILE trusting the fake's CA, a fallback to the system CA store
+    # would reach the fake server; the refusal must come first.
+    monkeypatch.setenv("SSL_CERT_FILE", str(certs.ca))
+    with pytest.raises(mod.WorkerError) as info:
+        mod.Api(fake.url, ca_file, TOKEN_ID, TOKEN_SECRET).request("GET", "/access/permissions")
+    rendered = rendered_error(info)
+    assert "ca_file" in str(info.value)
+    assert TOKEN_ID not in rendered
+    assert_no_secret(rendered)
+    assert fake.log == []
+
+    code = run_main(module_args(fake, certs, ca_file=ca_file))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert "ca_file" in payload["msg"]
+    assert TOKEN_ID not in out + err
+    assert fake.log == []
+
+
+@pytest.mark.parametrize("ca_file", [None, 0, b"ca.pem"], ids=["none", "int", "bytes"])
+def test_non_string_ca_file_is_refused_before_any_connection(fake, certs, monkeypatch, ca_file):
+    monkeypatch.setenv("SSL_CERT_FILE", str(certs.ca))
+    with pytest.raises(mod.WorkerError) as info:
+        mod.Api(fake.url, ca_file, TOKEN_ID, TOKEN_SECRET)
+    rendered = rendered_error(info)
+    assert "ca_file" in str(info.value)
+    assert TOKEN_ID not in rendered
+    assert_no_secret(rendered)
+    assert fake.log == []
+
+
 # --- Visibility -------------------------------------------------------------
 
 

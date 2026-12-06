@@ -148,6 +148,8 @@ class Api:
             raise WorkerError("token_id must look like <user>@<realm>!<tokenname>")
         if not isinstance(token_secret, str) or not SECRET_RE.fullmatch(token_secret):
             raise WorkerError("token_secret must be a UUID")
+        if not isinstance(ca_file, str) or not ca_file.strip():
+            raise WorkerError("ca_file must name the Proxmox CA certificate file")
         self.host, self.port, self.prefix = self._parse_url(url)
         self.ca_file = ca_file
         self.token_id = token_id
