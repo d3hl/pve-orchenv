@@ -1,5 +1,11 @@
 ---
 # One lifecycle action for the operator worker VM.
+- name: Require the Proxmox CA file setting
+  ansible.builtin.assert:
+    that:
+      - worker_vm_ca_file | trim | length > 0
+    fail_msg: WORKER_PVE_CA_FILE in config/worker.env is empty. Set it to the Proxmox CA certificate file; the play stops before any Proxmox API call.
+
 # The module's own no_log on token_secret keeps the token out of the result.
 - name: Run the requested worker VM lifecycle action
   pve_worker_vm:

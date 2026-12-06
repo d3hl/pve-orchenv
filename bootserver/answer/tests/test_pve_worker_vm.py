@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+import jinja2
 import pytest
 import yaml
 from ansible.module_utils.testing import patch_module_args
@@ -94,6 +95,8 @@ IMAGE_STORAGE_PATH = f"/storage/{IMAGE_STORAGE}"
 BRIDGE_PATH = f"/sdn/zones/localnetwork/{BRIDGE}"
 
 ACTION_NAMES = ["provision", "start", "destroy"]
+
+CA_FILE_ASSERT = "worker_vm_ca_file | trim | length > 0"
 
 
 JSON_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
@@ -2684,8 +2687,9 @@ def test_role_defaults_read_the_gitignored_env_file():
 
 def test_role_task_passes_every_required_module_argument():
     tasks = load_yaml(ROLE_TASKS)
-    assert isinstance(tasks, list) and len(tasks) == 1
-    task = tasks[0]
+    assert isinstance(tasks, list) and tasks
+    task = tasks[-1]
+    assert "pve_worker_vm" in task
     assert task["name"]
     arguments = task["pve_worker_vm"]
     expected = {
@@ -2720,7 +2724,39 @@ def test_no_ansible_file_weakens_tls():
         assert "validate_certs" not in Path(path).read_text()
 
 
+def test_role_asserts_the_ca_file_setting_before_the_module():
+    tasks = load_yaml(ROLE_TASKS)
+    assert isinstance(tasks, list) and len(tasks) == 2
+    assert tasks[0]["name"] == "Require the Proxmox CA file setting"
+    assertion = tasks[0]["ansible.builtin.assert"]
+    that = assertion["that"]
+    if isinstance(that, str):
+        that = [that]
+    assert that == [CA_FILE_ASSERT]
+    fail_msg = assertion["fail_msg"]
+    assert "WORKER_PVE_CA_FILE" in fail_msg
+    assert "{{" not in fail_msg and "{%" not in fail_msg
+    assert tasks[1]["name"] == "Run the requested worker VM lifecycle action"
+    assert "pve_worker_vm" in tasks[1]
+    check = jinja2.Environment().compile_expression(that[0])
+    for value in ("", "   ", "\t\n"):
+        assert check(worker_vm_ca_file=value) is False
+    assert check(worker_vm_ca_file="/etc/pve-orchenv/pve-ca.pem") is True
+
+
 # --- Operator documentation -------------------------------------------------
+
+
+def test_worker_docs_say_the_ca_file_setting_is_required():
+    section = WORKER_DOCS.read_text().split("### Configuration", 1)[1].split(
+        "### Image staging", 1
+    )[0]
+    text = " ".join(section.split())
+    assert "`WORKER_PVE_CA_FILE` is required" in text
+    assert (
+        "an empty or whitespace-only value stops the play before any Proxmox API call"
+        in text
+    )
 
 
 def test_worker_docs_scope_storage_and_bridge_grants():
