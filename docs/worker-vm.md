@@ -82,6 +82,10 @@ WORKER_GATEWAY=192.0.2.1
 WORKER_NAMESERVER=192.0.2.53
 ```
 
+`WORKER_PVE_CA_FILE` is required: an empty or whitespace-only value stops the play before
+any Proxmox API call. The role checks only that the value is set; the module refuses a path
+it cannot read before it connects.
+
 The token secret is **not** in that file. Store it in 1Password and let `op run` inject
 it as `WORKER_PVE_TOKEN_SECRET`, keeping `ANSIBLE_CONFIG` in the environment:
 
