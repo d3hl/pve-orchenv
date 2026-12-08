@@ -2850,6 +2850,19 @@ def test_docs_cover_worker_runtime_config():
         if "opencode2 " in block
     ]
     assert commands == [prefix + "auth login", prefix + "models | grep -c '^opencode-go/'"]
+    switch = section[section.index("### Live check and updates"):section.index("### Not proven here")]
+    steps = (
+        "already-active worker",
+        "Hold task dispatch through the switch",
+        "store the new key with the",
+        "only then rerun `worker_action=configure`",
+        "Resume tasks only after the `opencode2 models` check",
+        "greater than zero",
+    )
+    for text in steps:
+        assert text in switch, text
+    positions = [switch.index(text) for text in steps]
+    assert positions == sorted(positions)
 
 
 def test_docs_do_not_claim_selinux_confinement():

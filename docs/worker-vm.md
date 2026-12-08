@@ -384,7 +384,6 @@ sudo -u worker /usr/bin/env -C /var/lib/orca-worker -i HOME=/var/lib/orca-worker
   PATH=/opt/orca-worker/bin:/usr/bin opencode2 models | grep -c '^opencode-go/'
 ```
 
-
 ### Service
 
 `orca-worker.service` runs as `worker:worker` with all settings in the unit file. It
@@ -500,6 +499,15 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
 Updates are a deliberate operator run of `worker_action=configure` with new pinned versions
 or checksums, followed by a fresh live check. No automated workflow configures or updates
 the worker.
+
+To switch an already-active worker to another OpenCode provider or model, put its key in
+place first, because `configure` repins the model at once, starts the service again and
+does not stop the worker from taking tasks. Hold task dispatch through the switch: pause
+the coordinator automation that dispatches to this worker. Then store the new key with the
+`opencode2 auth login` command in "Host files", and only then rerun `worker_action=configure`
+and the live check. Resume tasks only after the `opencode2 models` check in "Host files",
+run with the same environment, prints a count greater than zero: the live check reads
+only the configured model, not the provider.
 
 ### Not proven here
 
