@@ -438,11 +438,12 @@ not already have it) that labels only the runtime bin folders as `bin_t`: both
 `orcad-artifacts/<platform>/runtimes/<node>/bin` and Orca 1.4.292's
 `orcad-artifacts/<platform>/orca-server-<version>-<platform>/runtimes/<node>/bin`. It runs
 `restorecon -R` on the artifacts tree after every runtime selection (so a new Orca version's
-runtime is labelled too). After `restorecon`, for the resolved runtime and every runtime
-named by an `ExecStart` in `/etc/systemd/system/orca-worker.service.d/*.conf` (such as the
-Orca upgrade's drop-in, which configure keeps), configure requires `matchpathcon` and the
-file's own label (`ls -Z`) to show `bin_t` and the `systemd-run` start to succeed before it
-installs or restarts the unit; otherwise it fails. The rest of `/var/lib/orca-worker` stays
+runtime is labelled too). After `restorecon`, configure reads
+`/etc/systemd/system/orca-worker.service.d/*.conf` in filename order, honours `ExecStart=`
+resets the way systemd does, and for the resolved runtime and every drop-in runtime still in
+effect (such as the Orca upgrade's drop-in, which configure keeps), requires `matchpathcon`
+and the file's own label (`ls -Z`) to show `bin_t` and the `systemd-run` start to succeed
+before it installs or restarts the unit; otherwise it fails. The rest of `/var/lib/orca-worker` stays
 `var_lib_t`.
 
 ### Collecting results

@@ -53,8 +53,9 @@
     fail_msg: "the Orca server runtime or entry is not under /var/lib/orca-worker/orca-serve/orcad-artifacts/; orca-worker.service was not installed"
     quiet: true
 
-# Orca's upgrade drop-in can point the unit at a nested runtime, so list every runtime
-# the unit can run and check each one below, not only the runtime selected above.
+# Orca's upgrade drop-in can point the unit at a nested runtime. Read the drop-ins in
+# filename order, honour ExecStart= resets like systemd, and list every runtime still in
+# effect (case-sensitively) so each is checked below, not only the runtime selected above.
 - name: Find the worker service drop-ins
   ansible.builtin.find:
     paths:
@@ -75,8 +76,10 @@
 - name: List the runtimes the worker service can run
   ansible.builtin.set_fact:
     worker_host_serve_runtimes: >-
-      {{ ([worker_host_serve_runtime] + (worker_host_serve_dropins.results | map(attribute='content')
-      | map('b64decode') | map('regex_findall', '(?m)^[ \t]*ExecStart[ \t]*=[ \t]*(\S+)') | flatten)) | unique }}
+      {{ ([worker_host_serve_runtime] + (worker_host_serve_dropins.results | sort(attribute='item.path', case_sensitive=true)
+      | map(attribute='content') | map('b64decode') | map('regex_replace', '\Z', '\n') | join('')
+      | regex_replace('\A', '\n') | regex_replace('(?s)\A.*\n[ \t]*ExecStart[ \t]*=[ \t]*\n', '\n')
+      | regex_findall('(?m)^[ \t]*ExecStart[ \t]*=[ \t]*(\S+)'))) | unique(case_sensitive=true) }}
 
 - name: Check the runtimes the worker service can run
   ansible.builtin.assert:

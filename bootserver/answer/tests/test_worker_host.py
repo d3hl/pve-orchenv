@@ -1441,6 +1441,7 @@ NESTED_RUNTIME = (
     SERVE_ARTIFACTS
     + "linux-x64-glibc/orca-server-1.4.292-linux-x64/runtimes/node-a7ec1b37/bin/node"
 )
+OLD_NESTED = NESTED_RUNTIME.replace("1.4.292", "1.4.291")
 FCONTEXT_LIST_ARGV = ["/usr/sbin/semanage", "fcontext", "--list", "--locallist"]
 FCONTEXT_ADD_ARGV = [
     "/usr/sbin/semanage",
@@ -1793,8 +1794,14 @@ def test_service_reads_dropins():
     assert check[1]["quiet"] is True
 
 
-def slurped(content):
-    return {"content": base64.b64encode(content.encode()).decode()}
+def slurped(content, name="40-orcaup.conf"):
+    return {
+        "item": {"path": "/etc/systemd/system/orca-worker.service.d/" + name},
+        "content": base64.b64encode(content.encode()).decode(),
+    }
+
+
+SERVE_CASE_RUNTIME = SERVE_RUNTIME.replace("node-a7ec1b37", "node-A7EC1B37")
 
 
 @pytest.mark.parametrize(("contents", "expected"), [
@@ -1810,6 +1817,68 @@ def slurped(content):
     ),
     ([slurped("[Service]\nEnvironment=HOME=/var/lib/orca-worker\n")], [SERVE_RUNTIME]),
     ([slurped("ExecStart=" + SERVE_RUNTIME + "\n")], [SERVE_RUNTIME]),
+    (
+        [slurped("[Service]\nExecStart=" + SERVE_CASE_RUNTIME + " x.js\n")],
+        [SERVE_RUNTIME, SERVE_CASE_RUNTIME],
+    ),
+    (
+        [
+            slurped(
+                "[Service]\nExecStart=\nExecStart=" + NESTED_RUNTIME + " x.js\n",
+                "20-current.conf",
+            ),
+            slurped(
+                "[Service]\nExecStart=\nExecStart=" + OLD_NESTED + " x.js\n",
+                "10-old.conf",
+            ),
+        ],
+        [SERVE_RUNTIME, NESTED_RUNTIME],
+    ),
+    (
+        [slurped(
+            "[Service]\nExecStart=\nExecStart=" + OLD_NESTED
+            + " x.js\nExecStart=\nExecStart=" + NESTED_RUNTIME + " x.js\n"
+        )],
+        [SERVE_RUNTIME, NESTED_RUNTIME],
+    ),
+    (
+        [
+            slurped("[Service]\nExecStart=" + OLD_NESTED + " x\n", "10-a.conf"),
+            slurped("[Service]\nExecStart=", "20-b.conf"),
+        ],
+        [SERVE_RUNTIME],
+    ),
+    (
+        [
+            slurped("[Service]\nExecStart=\nExecStart=" + OLD_NESTED + " x.js", "10-a.conf"),
+            slurped("ExecStart=\nExecStart=" + NESTED_RUNTIME + " x.js", "20-b.conf"),
+        ],
+        [SERVE_RUNTIME, NESTED_RUNTIME],
+    ),
+    (
+        [
+            slurped("[Service]\nExecStart=" + OLD_NESTED + " x\n", "10-a.conf"),
+            slurped(
+                "[Service]\n  ExecStart =  \nExecStart = " + NESTED_RUNTIME + " y\n",
+                "20-b.conf",
+            ),
+        ],
+        [SERVE_RUNTIME, NESTED_RUNTIME],
+    ),
+    (
+        [slurped(
+            "[Service]\n#ExecStart=" + OLD_NESTED
+            + " x.js\nExecStart=\nExecStart=" + NESTED_RUNTIME + " x.js\n"
+        )],
+        [SERVE_RUNTIME, NESTED_RUNTIME],
+    ),
+    (
+        [
+            slurped("[Service]\nMemoryMax=6G", "10-a.conf"),
+            slurped("[Service]\nExecStart=" + NESTED_RUNTIME + " y", "20-b.conf"),
+        ],
+        [SERVE_RUNTIME, NESTED_RUNTIME],
+    ),
 ])
 def test_service_lists_every_runtime(contents, expected):
     tasks = list(tasks_of(TASKS / "service.yml"))
