@@ -53,69 +53,55 @@
     fail_msg: "the Orca server runtime or entry is not under /var/lib/orca-worker/orca-serve/orcad-artifacts/; orca-worker.service was not installed"
     quiet: true
 
-# Orca's upgrade drop-in can point the unit at a nested runtime. configure reads only
-# regular *.conf files whose settings sit under [Service], without continuations or
-# carriage returns, and lists every runtime still in effect so each is checked below.
-- name: Read the worker service drop-in folder
-  ansible.builtin.stat:
-    path: /etc/systemd/system/orca-worker.service.d
-  register: worker_host_serve_dropin_dir
-
-- name: Find the worker service drop-ins
-  ansible.builtin.find:
-    paths:
-      - /etc/systemd/system/orca-worker.service.d
-    patterns:
-      - "*.conf"
-    file_type: any
-    hidden: false
-    recurse: false
-  register: worker_host_serve_dropin_files
-
-- name: Check the worker service drop-ins are regular files
-  ansible.builtin.assert:
-    that:
-      - >-
-        not worker_host_serve_dropin_dir.stat.exists
-        or (worker_host_serve_dropin_dir.stat.isdir and worker_host_serve_dropin_files.skipped_paths | length == 0)
-      - worker_host_serve_dropin_files.files | rejectattr('isreg') | list | length == 0
-    fail_msg: >-
-      /etc/systemd/system/orca-worker.service.d is not a readable folder or holds a *.conf
-      entry that is not a regular file; configure reads only regular drop-in files;
-      orca-worker.service was not installed
-    quiet: true
-
+# Keep Orca's upgrade drop-ins. Refuse other locations rather than trying to
+# duplicate systemd's precedence and masking rules.
 - name: Read the worker service drop-ins
-  ansible.builtin.slurp:
-    src: "{{ item.path }}"
-  loop: "{{ worker_host_serve_dropin_files.files | sort(attribute='path', case_sensitive=true) }}"
-  loop_control:
-    label: "{{ item.path }}"
-  register: worker_host_serve_dropins
+  ansible.builtin.script:
+    cmd: worker_service_dropins.py
+    executable: /usr/bin/python3
+  register: worker_host_serve_dropin_scan
+  changed_when: false
+
+- name: Record the worker service drop-in snapshot
+  ansible.builtin.set_fact:
+    worker_host_serve_dropins: "{{ worker_host_serve_dropin_scan.stdout | from_json }}"
 
 - name: Check each worker service drop-in uses only plain Service settings
   ansible.builtin.assert:
     that:
-      - item.content | b64decode is not search('\r')
+      - item.content | b64decode is not search('[\x00-\x08\x0b-\x1f\x7f]')
       - item.content | b64decode is not search('(?m)\\\\[ \t]*$')
       - item.content | b64decode is not search('(?m)^[ \t]*\[(?!Service\][ \t]*$)')
       - item.content | b64decode is match('(?:[ \t]*(?:[#;][^\n]*)?\n)*(?:[ \t]*\[Service\]|[ \t]*(?:[#;][^\n]*)?\Z)')
+      - item.content | b64decode is not search('(?m)^[ \t]*ExecStart[ \t]*=(?:[^\n]*[ \t])?;(?=[ \t]|$)')
     fail_msg: >-
-      {{ item.item.path }} has a line ending in a backslash, a carriage return, a section
-      other than [Service] or a setting before its first [Service] line, which configure
-      cannot read reliably; orca-worker.service was not installed
+      {{ item.item.path }} has a line ending in a backslash, an unsupported control character, a section
+      other than [Service], a setting before its first [Service] line or a multi-command
+      ExecStart line, which configure cannot read reliably; orca-worker.service was not installed
     quiet: true
-  loop: "{{ worker_host_serve_dropins.results }}"
+  loop: "{{ worker_host_serve_dropins }}"
   loop_control:
     label: "{{ item.item.path }}"
 
+- name: List the effective worker ExecStart paths
+  ansible.builtin.set_fact:
+    worker_host_serve_exec: >-
+      {%- set lines = worker_host_serve_dropins | sort(attribute='item.path', case_sensitive=true)
+      | map(attribute='content') | map('b64decode') | join('\n') -%}
+      {%- set after_reset = lines | regex_replace('(?ms)\A.*^[ \t]*ExecStart[ \t]*=[ \t]*(?:\n|\Z)', '') -%}
+      {{ ([worker_host_serve_runtime] if lines == after_reset else [])
+      + (after_reset | regex_findall('(?m)^[ \t]*ExecStart[ \t]*=[ \t]*(\S+)')) }}
+
+- name: Check the worker service has an effective ExecStart
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_exec | length > 0
+    fail_msg: "the last ExecStart= reset leaves orca-worker.service without a command; the unit was not installed"
+    quiet: true
+
 - name: List the runtimes the worker service can run
   ansible.builtin.set_fact:
-    worker_host_serve_runtimes: >-
-      {{ ([worker_host_serve_runtime] + (worker_host_serve_dropins.results | sort(attribute='item.path', case_sensitive=true)
-      | map(attribute='content') | map('b64decode') | map('regex_replace', '\Z', '\n') | join('')
-      | regex_replace('\A', '\n') | regex_replace('(?s)\A.*\n[ \t]*ExecStart[ \t]*=[ \t]*\n', '\n')
-      | regex_findall('(?m)^[ \t]*ExecStart[ \t]*=[ \t]*(\S+)'))) | unique(case_sensitive=true) }}
+    worker_host_serve_runtimes: "{{ ([worker_host_serve_runtime] + worker_host_serve_exec) | unique(case_sensitive=true) }}"
 
 - name: Check the runtimes the worker service can run
   ansible.builtin.assert:
@@ -144,19 +130,6 @@
   register: worker_host_local_fcontexts
   changed_when: false
 
-- name: Remove the old worker server runtime rule
-  ansible.builtin.command:
-    argv:
-      - /usr/sbin/semanage
-      - fcontext
-      - --delete
-      - /var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?
-  when: >-
-    worker_host_local_fcontexts.stdout_lines
-    | select('match', '^' ~ ('/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?' | regex_escape) ~ '\s')
-    | list | length > 0
-  changed_when: true
-
 - name: Label the worker server runtime bin_t
   ansible.builtin.command:
     argv:
@@ -168,8 +141,22 @@
       - /var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+(/[^/]+)?/runtimes/[^/]+/bin(/.*)?
   when: >-
     worker_host_local_fcontexts.stdout_lines
-    | select('match', '^' ~ ('/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+(/[^/]+)?/runtimes/[^/]+/bin(/.*)?' | regex_escape) ~ '\s.*:bin_t:')
+    | select('match', '^' ~ ('/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+(/[^/]+)?/runtimes/[^/]+/bin(/.*)?' | regex_escape)
+    ~ '\s+all files\s+\S+:bin_t:\S+\s*$')
     | list | length == 0
+  changed_when: true
+
+- name: Remove the old worker server runtime rule
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/semanage
+      - fcontext
+      - --delete
+      - /var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?
+  when: >-
+    worker_host_local_fcontexts.stdout_lines
+    | select('match', '^' ~ ('/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?' | regex_escape) ~ '\s+all files\s+\S+\s*$')
+    | list | length > 0
   changed_when: true
 
 - name: Relabel the worker server runtime
@@ -220,7 +207,7 @@
         | list | length == worker_host_serve_runtimes | length
     fail_msg: >-
       a runtime orca-worker.service can run is not labelled bin_t (matchpathcon -n and
-      ls -Z must both show bin_t); check the semanage fcontext rule and rerun restorecon;
+      stat --dereference --format=%C must both show bin_t); check the semanage fcontext rule and rerun restorecon;
       no runtime was started and orca-worker.service was not installed
     quiet: true
 
@@ -238,6 +225,10 @@
       - Group=worker
       - -p
       - NoNewPrivileges=yes
+      - -p
+      - RuntimeMaxSec=30s
+      - -p
+      - TimeoutStopSec=5s
       - "{{ item }}"
       - --version
   loop: "{{ worker_host_serve_runtimes }}"
@@ -258,6 +249,20 @@
       read journalctl for the failed systemd-run unit; orca-worker.service was not installed
     quiet: true
 
+- name: Re-read the worker service drop-ins before installing
+  ansible.builtin.script:
+    cmd: worker_service_dropins.py
+    executable: /usr/bin/python3
+  register: worker_host_serve_dropin_recheck
+  changed_when: false
+
+- name: Check worker service drop-ins are unchanged before installing
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_dropin_recheck.stdout | from_json == worker_host_serve_dropins
+    fail_msg: "worker service drop-ins changed during validation; rerun configure"
+    quiet: true
+
 - name: Install the worker service unit
   ansible.builtin.template:
     src: orca-worker.service.j2
@@ -265,17 +270,36 @@
     owner: root
     group: root
     mode: "0644"
-  notify: Restart orca-worker
+  register: worker_host_serve_unit
+
+# systemctl enable can reload the manager, so do it before checking the loaded unit.
+- name: Enable the worker service
+  ansible.builtin.systemd_service:
+    name: orca-worker
+    enabled: true
 
 - name: Reload systemd
   ansible.builtin.systemd_service:
     daemon_reload: true
 
-- name: Enable and start the worker service
+- name: Read the worker drop-ins and verify the loaded service
+  ansible.builtin.script:
+    cmd: "worker_service_dropins.py {{ worker_host_serve_exec | to_json | quote }}"
+    executable: /usr/bin/python3
+  register: worker_host_serve_dropin_loaded
+  changed_when: false
+
+- name: Check worker service drop-ins are unchanged after reload
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_dropin_loaded.stdout | from_json == worker_host_serve_dropins
+    fail_msg: "worker service drop-ins changed during reload; rerun configure before starting the service"
+    quiet: true
+
+- name: Start or restart the worker service
   ansible.builtin.systemd_service:
     name: orca-worker
-    enabled: true
-    state: started
+    state: "{{ 'restarted' if worker_host_serve_unit.changed else 'started' }}"
 
 - name: Run any pending worker service restart
   ansible.builtin.meta: flush_handlers

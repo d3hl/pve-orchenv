@@ -436,22 +436,34 @@ file-context rule with `semanage fcontext` (only when the local rule list does n
 already have it) that labels as `bin_t` both `orcad-artifacts/<platform>/runtimes/<node>/bin`
 and Orca 1.4.292's nested
 `orcad-artifacts/<platform>/orca-server-<version>-<platform>/runtimes/<node>/bin`, and
-configure removes the old one-level rule when it is still listed. It runs `restorecon -R`
-on the artifacts tree after every runtime selection (so a new Orca version's runtime is
-labelled too). The rest of `/var/lib/orca-worker` stays `var_lib_t`.
+configure makes sure the new all-files rule is present before removing the old
+all-files rule. It runs `restorecon -R` on the artifacts tree after every runtime
+selection so a new Orca version's runtime is labelled too. The rest of `/var/lib/orca-worker` stays `var_lib_t`.
 
-`configure` reads every `*.conf` drop-in in
-`/etc/systemd/system/orca-worker.service.d` in filename order (it keeps them, for example
-the drop-in an Orca upgrade writes) and lists the resolved runtime plus every drop-in
-`ExecStart` runtime still in effect after an `ExecStart=` reset. It stops, before the
-unit is installed or restarted, when an entry is not a regular file, or a drop-in has a
-line ending in a backslash, a carriage return, a section other than `[Service]`, or a
-setting before its first `[Service]` line. Then configure checks, in this order: every
-listed runtime is a plain absolute path under
-`/var/lib/orca-worker/orca-serve/orcad-artifacts/`; after `restorecon`, `matchpathcon`
-and the file's own label (`ls -Z`) both show `bin_t`; only then it starts each runtime
-with `systemd-run` as `worker` (`User=worker`, `Group=worker`, `NoNewPrivileges=yes`,
-`--version`). Any failure stops configure before the unit is installed or restarted.
+`configure` keeps Orca's upgrade drop-ins and reads each `*.conf` in
+`/etc/systemd/system/orca-worker.service.d` in filename order. Each entry must
+be a regular file. It refuses worker
+drop-ins in other systemd locations, including `/run`, dash-prefix, alias and
+service-wide drop-in directories. It also refuses lines ending in a backslash,
+a carriage return or other unsupported control characters, sections other than
+`[Service]`, settings before the first `[Service]` line, and multiple commands on
+a single `ExecStart` line. A final `ExecStart=` reset with no replacement command
+is an error.
+
+Configure checks the resolved runtime and each effective `ExecStart` runtime
+in this order. Each must be a plain absolute path under
+`/var/lib/orca-worker/orca-serve/orcad-artifacts/`. After `restorecon`, the expected
+label from `matchpathcon -n` and the target label from
+`stat --dereference --format=%C` must both show `bin_t`. The `stat` command follows
+symlinks so it checks the file systemd will execute. Configure then checks that
+each runtime prints a Node version in a transient `systemd-run` service as `worker`,
+with `NoNewPrivileges=yes` and a 30-second runtime limit.
+
+Configure rechecks drop-in names and contents before installing the unit and
+again after reload. Before starting or restarting the worker, it verifies that
+systemd loaded the managed unit, the same drop-in paths and the checked
+`ExecStart` paths. If a drop-in changes, finish the upgrade or edit and rerun
+configure.
 
 ### Collecting results
 

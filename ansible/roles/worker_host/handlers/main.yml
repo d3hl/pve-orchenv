@@ -22,8 +22,3 @@
   ansible.builtin.service:
     name: chronyd
     state: restarted
-
-- name: Restart orca-worker
-  ansible.builtin.systemd_service:
-    name: orca-worker
-    state: restarted
