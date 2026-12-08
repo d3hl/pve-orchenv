@@ -357,12 +357,33 @@ files inside worker-owned `0700` directories. `/var/lib/orca-worker/config/openc
 pins the model `opencode-go/deepseek-v4.1-flash` (the OpenCode Go subscription) and holds
 no credentials. `/var/lib/orca-worker/config/git/config` sets the commit identity
 `contract-master DeepSeek worker <d3-worker@d3hl.invalid>` and adds no credential helper.
-The owner stores an OpenCode Go service account key (not a personal key) at activation,
-outside the role: as `worker`, run `opencode2 auth login` and choose OpenCode. The key
-never goes into this repository, the role or its templates. Store it before
-`worker_action=configure`: without it OpenCode falls back to `opencode/big-pickle`
-without an error, and the live check reads only the configured model, so also confirm
-that `opencode2 models` lists `opencode-go/` models.
+The owner stores an OpenCode Go service account key (not a personal key) outside the role,
+after the first `worker_action=configure` run (which creates `worker` and installs
+`opencode2`) and before the worker takes any task. Log in to the VM as `admin` and,
+as `worker`, run `opencode2 auth login` with the service's working directory and
+environment, then choose OpenCode:
+
+```sh
+sudo -u worker /usr/bin/env -C /var/lib/orca-worker -i HOME=/var/lib/orca-worker \
+  XDG_CONFIG_HOME=/var/lib/orca-worker/config XDG_DATA_HOME=/var/lib/orca-worker/data \
+  XDG_CACHE_HOME=/var/lib/orca-worker/cache XDG_STATE_HOME=/var/lib/orca-worker/state \
+  PATH=/opt/orca-worker/bin:/usr/bin opencode2 auth login
+```
+
+OpenCode keeps the key in `$XDG_DATA_HOME/opencode/opencode.db`, so a login without
+`XDG_DATA_HOME=/var/lib/orca-worker/data` stores it where the service never reads it.
+The key never goes into this repository, the role or its templates. Without the key
+OpenCode falls back to `opencode/big-pickle` without an error, and the live check reads
+only the configured model, so confirm with the same environment that `opencode2 models`
+lists `opencode-go/` models (the count must be greater than zero):
+
+```sh
+sudo -u worker /usr/bin/env -C /var/lib/orca-worker -i HOME=/var/lib/orca-worker \
+  XDG_CONFIG_HOME=/var/lib/orca-worker/config XDG_DATA_HOME=/var/lib/orca-worker/data \
+  XDG_CACHE_HOME=/var/lib/orca-worker/cache XDG_STATE_HOME=/var/lib/orca-worker/state \
+  PATH=/opt/orca-worker/bin:/usr/bin opencode2 models | grep -c '^opencode-go/'
+```
+
 
 ### Service
 
