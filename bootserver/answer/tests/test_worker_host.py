@@ -1136,11 +1136,17 @@ def test_opencode_config_pins_the_model():
     rendered = render("worker-opencode.json.j2")
     assert json.loads(rendered) == {
         "$schema": "https://opencode.ai/config.json",
-        "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        "model": "opencode-go/deepseek-v4.1-flash",
     }
     lowered = rendered.lower()
     for word in ("key", "token", "secret", "password"):
         assert word not in lowered, word
+
+
+def test_opencode_model_pin_is_opencode_go():
+    assert load_yaml(VARS_FILE)["worker_host_opencode_model"] == "opencode-go/deepseek-v4.1-flash"
+    for path in (VARS_FILE, VERIFY_WORKER, DOCS):
+        assert "openrouter" not in path.read_text().lower(), path
 
 
 def test_worker_git_identity():
@@ -2643,9 +2649,13 @@ def test_verify_runtime_config_checks():
         ],
         "Check the worker reads the pinned OpenCode model": [
             ("verify_opencode_model",
-             {"rc": 0, "stdout": "openrouter/deepseek/deepseek-v4.1-flash-1017\n"},
+             {"rc": 0, "stdout": "opencode-go/deepseek-v4.1-flash\n"},
              False),
+            ("verify_opencode_model", {"rc": 0, "stdout": "opencode/big-pickle"}, True),
             ("verify_opencode_model", {"rc": 0, "stdout": "openrouter/other"}, True),
+            ("verify_opencode_model",
+             {"rc": 0, "stdout": "opencode-go/deepseek-v4.1-flash-1017"},
+             True),
             ("verify_opencode_model", {"rc": 1, "stdout": ""}, True),
         ],
         "Check the worker git identity": [
@@ -2816,13 +2826,43 @@ def test_docs_cover_worker_runtime_config():
     for text in (
         "/opt/orca-worker/bin/opencode2",
         "/var/lib/orca-worker/config/opencode/opencode.json",
-        "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        "opencode-go/deepseek-v4.1-flash",
         "/var/lib/orca-worker/config/git/config",
         "d3-worker@d3hl.invalid",
-        "OpenRouter key",
+        "OpenCode Go service account key",
+        "`opencode2 auth login`",
+        "as `worker`",
     ):
         assert text in section, text
-    assert not re.search(r"OpenRouter key[^.]*(in|from) the role", section)
+    assert not re.search(r"OpenCode Go service account key[^.]*(in|from) the role", section)
+    assert "openrouter" not in section.lower()
+    assert "after the first `worker_action=configure` run" in section
+    assert not re.search(r"before\s+`worker_action=configure`", section)
+    prefix = (
+        "sudo -u worker /usr/bin/env -C /var/lib/orca-worker -i HOME=/var/lib/orca-worker "
+        "XDG_CONFIG_HOME=/var/lib/orca-worker/config XDG_DATA_HOME=/var/lib/orca-worker/data "
+        "XDG_CACHE_HOME=/var/lib/orca-worker/cache XDG_STATE_HOME=/var/lib/orca-worker/state "
+        "PATH=/opt/orca-worker/bin:/usr/bin opencode2 "
+    )
+    commands = [
+        " ".join(block.replace("\\\n", " ").split())
+        for block in re.findall(r"```sh\n(.*?)```", section, re.S)
+        if "opencode2 " in block
+    ]
+    assert commands == [prefix + "auth login", prefix + "models | grep -c '^opencode-go/'"]
+    switch = section[section.index("### Live check and updates"):section.index("### Not proven here")]
+    steps = (
+        "already-active worker",
+        "Hold task dispatch through the switch",
+        "store the new key with the",
+        "only then rerun `worker_action=configure`",
+        "Resume tasks only after the `opencode2 models` check",
+        "greater than zero",
+    )
+    for text in steps:
+        assert text in switch, text
+    positions = [switch.index(text) for text in steps]
+    assert positions == sorted(positions)
 
 
 def test_docs_do_not_claim_selinux_confinement():

@@ -3,7 +3,7 @@
 worker_host_opencode_version: "2.1.4"
 worker_host_orca_version: "1.4.281"
 worker_host_port: 6792
-worker_host_opencode_model: "openrouter/deepseek/deepseek-v4.1-flash-1017"
+worker_host_opencode_model: "opencode-go/deepseek-v4.1-flash"
 worker_host_git_name: "contract-master DeepSeek worker"
 worker_host_git_email: "d3-worker@d3hl.invalid"
 # One IPv4 host address, no prefix and no surrounding text.
