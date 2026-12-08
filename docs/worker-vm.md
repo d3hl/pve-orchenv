@@ -375,13 +375,13 @@ OpenCode keeps the key in `$XDG_DATA_HOME/opencode/opencode.db`, so a login with
 The key never goes into this repository, the role or its templates. Without the key
 OpenCode falls back to `opencode/big-pickle` without an error, and the live check reads
 only the configured model, so confirm with the same environment that `opencode2 models`
-lists `opencode-go/` models (the count must be greater than zero):
+lists the pinned model itself. Resume tasks only when this check prints `1`:
 
 ```sh
 sudo -u worker /usr/bin/env -C /var/lib/orca-worker -i HOME=/var/lib/orca-worker \
   XDG_CONFIG_HOME=/var/lib/orca-worker/config XDG_DATA_HOME=/var/lib/orca-worker/data \
   XDG_CACHE_HOME=/var/lib/orca-worker/cache XDG_STATE_HOME=/var/lib/orca-worker/state \
-  PATH=/opt/orca-worker/bin:/usr/bin opencode2 models | grep -c '^opencode-go/'
+  PATH=/opt/orca-worker/bin:/usr/bin opencode2 models | grep -cx 'opencode-go/deepseek-v4.1-flash'
 ```
 
 ### Service
@@ -506,8 +506,8 @@ does not stop the worker from taking tasks. Hold task dispatch through the switc
 the coordinator automation that dispatches to this worker. Then store the new key with the
 `opencode2 auth login` command in "Host files", and only then rerun `worker_action=configure`
 and the live check. Resume tasks only after the `opencode2 models` check in "Host files",
-run with the same environment, prints a count greater than zero: the live check reads
-only the configured model, not the provider.
+run with the same environment, prints `1`: the live check reads only the configured
+model, not the provider.
 
 ### Not proven here
 

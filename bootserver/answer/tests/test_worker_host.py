@@ -2849,7 +2849,11 @@ def test_docs_cover_worker_runtime_config():
         for block in re.findall(r"```sh\n(.*?)```", section, re.S)
         if "opencode2 " in block
     ]
-    assert commands == [prefix + "auth login", prefix + "models | grep -c '^opencode-go/'"]
+    assert commands == [prefix + "auth login", prefix + "models | grep -cx 'opencode-go/deepseek-v4.1-flash'"]
+    assert "greater than zero" not in section
+    assert "'^opencode-go/'" not in section
+    host_files = section[section.index("### Host files"):section.index("### Service")]
+    assert "Resume tasks only when this check prints `1`" in host_files
     switch = section[section.index("### Live check and updates"):section.index("### Not proven here")]
     steps = (
         "already-active worker",
@@ -2857,7 +2861,7 @@ def test_docs_cover_worker_runtime_config():
         "store the new key with the",
         "only then rerun `worker_action=configure`",
         "Resume tasks only after the `opencode2 models` check",
-        "greater than zero",
+        "prints `1`",
     )
     for text in steps:
         assert text in switch, text
