@@ -354,11 +354,35 @@ unchanged). The distribution `python3` is Python 3.12 and provides venv.
 The role also links `/opt/orca-worker/bin/opencode2` to the pinned OpenCode binary, the
 command Orca's `opencode2` agent starts, and installs two root-owned `0644` configuration
 files inside worker-owned `0700` directories. `/var/lib/orca-worker/config/opencode/opencode.json`
-pins the model `openrouter/deepseek/deepseek-v4.1-flash-1017` and holds no credentials.
-`/var/lib/orca-worker/config/git/config` sets the commit identity
+pins the model `opencode-go/deepseek-v4.1-flash` (the OpenCode Go subscription) and holds
+no credentials. `/var/lib/orca-worker/config/git/config` sets the commit identity
 `contract-master DeepSeek worker <d3-worker@d3hl.invalid>` and adds no credential helper.
-The owner enters a capped OpenRouter key at activation, outside the role; the key never
-goes into this repository, the role or its templates.
+The owner stores an OpenCode Go service account key (not a personal key) outside the role,
+after the first `worker_action=configure` run (which creates `worker` and installs
+`opencode2`) and before the worker takes any task. Log in to the VM as `admin` and,
+as `worker`, run `opencode2 auth login` with the service's working directory and
+environment, then choose OpenCode:
+
+```sh
+sudo -u worker /usr/bin/env -C /var/lib/orca-worker -i HOME=/var/lib/orca-worker \
+  XDG_CONFIG_HOME=/var/lib/orca-worker/config XDG_DATA_HOME=/var/lib/orca-worker/data \
+  XDG_CACHE_HOME=/var/lib/orca-worker/cache XDG_STATE_HOME=/var/lib/orca-worker/state \
+  PATH=/opt/orca-worker/bin:/usr/bin opencode2 auth login
+```
+
+OpenCode keeps the key in `$XDG_DATA_HOME/opencode/opencode.db`, so a login without
+`XDG_DATA_HOME=/var/lib/orca-worker/data` stores it where the service never reads it.
+The key never goes into this repository, the role or its templates. Without the key
+OpenCode falls back to `opencode/big-pickle` without an error, and the live check reads
+only the configured model, so confirm with the same environment that `opencode2 models`
+lists `opencode-go/` models (the count must be greater than zero):
+
+```sh
+sudo -u worker /usr/bin/env -C /var/lib/orca-worker -i HOME=/var/lib/orca-worker \
+  XDG_CONFIG_HOME=/var/lib/orca-worker/config XDG_DATA_HOME=/var/lib/orca-worker/data \
+  XDG_CACHE_HOME=/var/lib/orca-worker/cache XDG_STATE_HOME=/var/lib/orca-worker/state \
+  PATH=/opt/orca-worker/bin:/usr/bin opencode2 models | grep -c '^opencode-go/'
+```
 
 ### Service
 
@@ -475,6 +499,15 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
 Updates are a deliberate operator run of `worker_action=configure` with new pinned versions
 or checksums, followed by a fresh live check. No automated workflow configures or updates
 the worker.
+
+To switch an already-active worker to another OpenCode provider or model, put its key in
+place first, because `configure` repins the model at once, starts the service again and
+does not stop the worker from taking tasks. Hold task dispatch through the switch: pause
+the coordinator automation that dispatches to this worker. Then store the new key with the
+`opencode2 auth login` command in "Host files", and only then rerun `worker_action=configure`
+and the live check. Resume tasks only after the `opencode2 models` check in "Host files",
+run with the same environment, prints a count greater than zero: the live check reads
+only the configured model, not the provider.
 
 ### Not proven here
 
