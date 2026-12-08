@@ -53,7 +53,87 @@
     fail_msg: "the Orca server runtime or entry is not under /var/lib/orca-worker/orca-serve/orcad-artifacts/; orca-worker.service was not installed"
     quiet: true
 
+# Orca's upgrade drop-in can point the unit at a nested runtime. configure reads only
+# regular *.conf files whose settings sit under [Service], without continuations or
+# carriage returns, and lists every runtime still in effect so each is checked below.
+- name: Read the worker service drop-in folder
+  ansible.builtin.stat:
+    path: /etc/systemd/system/orca-worker.service.d
+  register: worker_host_serve_dropin_dir
+
+- name: Find the worker service drop-ins
+  ansible.builtin.find:
+    paths:
+      - /etc/systemd/system/orca-worker.service.d
+    patterns:
+      - "*.conf"
+    file_type: any
+    hidden: false
+    recurse: false
+  register: worker_host_serve_dropin_files
+
+- name: Check the worker service drop-ins are regular files
+  ansible.builtin.assert:
+    that:
+      - >-
+        not worker_host_serve_dropin_dir.stat.exists
+        or (worker_host_serve_dropin_dir.stat.isdir and worker_host_serve_dropin_files.skipped_paths | length == 0)
+      - worker_host_serve_dropin_files.files | rejectattr('isreg') | list | length == 0
+    fail_msg: >-
+      /etc/systemd/system/orca-worker.service.d is not a readable folder or holds a *.conf
+      entry that is not a regular file; configure reads only regular drop-in files;
+      orca-worker.service was not installed
+    quiet: true
+
+- name: Read the worker service drop-ins
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  loop: "{{ worker_host_serve_dropin_files.files | sort(attribute='path', case_sensitive=true) }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: worker_host_serve_dropins
+
+- name: Check each worker service drop-in uses only plain Service settings
+  ansible.builtin.assert:
+    that:
+      - item.content | b64decode is not search('\r')
+      - item.content | b64decode is not search('(?m)\\\\[ \t]*$')
+      - item.content | b64decode is not search('(?m)^[ \t]*\[(?!Service\][ \t]*$)')
+      - item.content | b64decode is match('(?:[ \t]*(?:[#;][^\n]*)?\n)*(?:[ \t]*\[Service\]|[ \t]*(?:[#;][^\n]*)?\Z)')
+    fail_msg: >-
+      {{ item.item.path }} has a line ending in a backslash, a carriage return, a section
+      other than [Service] or a setting before its first [Service] line, which configure
+      cannot read reliably; orca-worker.service was not installed
+    quiet: true
+  loop: "{{ worker_host_serve_dropins.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+
+- name: List the runtimes the worker service can run
+  ansible.builtin.set_fact:
+    worker_host_serve_runtimes: >-
+      {{ ([worker_host_serve_runtime] + (worker_host_serve_dropins.results | sort(attribute='item.path', case_sensitive=true)
+      | map(attribute='content') | map('b64decode') | map('regex_replace', '\Z', '\n') | join('')
+      | regex_replace('\A', '\n') | regex_replace('(?s)\A.*\n[ \t]*ExecStart[ \t]*=[ \t]*\n', '\n')
+      | regex_findall('(?m)^[ \t]*ExecStart[ \t]*=[ \t]*(\S+)'))) | unique(case_sensitive=true) }}
+
+- name: Check the runtimes the worker service can run
+  ansible.builtin.assert:
+    that:
+      - >-
+        worker_host_serve_runtimes
+        | select('match', '^/var/lib/orca-worker/orca-serve/orcad-artifacts/[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$')
+        | reject('search', '(^|/)[.][.]?(/|$)')
+        | list | length == worker_host_serve_runtimes | length
+    fail_msg: >-
+      a drop-in in /etc/systemd/system/orca-worker.service.d names an ExecStart runtime that
+      is not a plain absolute path under /var/lib/orca-worker/orca-serve/orcad-artifacts/;
+      no runtime was started and orca-worker.service was not installed
+    quiet: true
+
 # systemd services may not execute var_lib_t files; label only the runtime bin folders bin_t.
+# Orca 1.4.292 nests the runtime under orca-server-<version>-<platform>/runtimes/, so the
+# rule also matches one optional directory level and the old one-level rule is removed.
 - name: Read the local SELinux file context rules
   ansible.builtin.command:
     argv:
@@ -64,6 +144,19 @@
   register: worker_host_local_fcontexts
   changed_when: false
 
+- name: Remove the old worker server runtime rule
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/semanage
+      - fcontext
+      - --delete
+      - /var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?
+  when: >-
+    worker_host_local_fcontexts.stdout_lines
+    | select('match', '^' ~ ('/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?' | regex_escape) ~ '\s')
+    | list | length > 0
+  changed_when: true
+
 - name: Label the worker server runtime bin_t
   ansible.builtin.command:
     argv:
@@ -72,10 +165,10 @@
       - --add
       - --type
       - bin_t
-      - /var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?
+      - /var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+(/[^/]+)?/runtimes/[^/]+/bin(/.*)?
   when: >-
     worker_host_local_fcontexts.stdout_lines
-    | select('match', '^' ~ ('/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+/runtimes/[^/]+/bin(/.*)?' | regex_escape) ~ '\s.*:bin_t:')
+    | select('match', '^' ~ ('/var/lib/orca-worker/orca-serve/orcad-artifacts/[^/]+(/[^/]+)?/runtimes/[^/]+/bin(/.*)?' | regex_escape) ~ '\s.*:bin_t:')
     | list | length == 0
   changed_when: true
 
@@ -89,7 +182,49 @@
   register: worker_host_serve_relabel
   changed_when: "(worker_host_serve_relabel.stdout_lines + worker_host_serve_relabel.stderr_lines) | select('match', '^Relabeled ') | list | length > 0"
 
-- name: Run the worker server runtime as a service
+- name: Read the expected label of each worker server runtime
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/matchpathcon
+      - -n
+      - "{{ item }}"
+  loop: "{{ worker_host_serve_runtimes }}"
+  register: worker_host_serve_expected_labels
+  changed_when: false
+  failed_when: false
+
+- name: Read the label of each worker server runtime
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/stat
+      - --dereference
+      - --format=%C
+      - "{{ item }}"
+  loop: "{{ worker_host_serve_runtimes }}"
+  register: worker_host_serve_labels
+  changed_when: false
+  failed_when: false
+
+- name: Check each worker server runtime is labelled bin_t
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_expected_labels.results | length == worker_host_serve_runtimes | length
+      - >-
+        worker_host_serve_expected_labels.results | selectattr('rc', 'equalto', 0)
+        | map(attribute='stdout') | select('search', ':bin_t:')
+        | list | length == worker_host_serve_runtimes | length
+      - worker_host_serve_labels.results | length == worker_host_serve_runtimes | length
+      - >-
+        worker_host_serve_labels.results | selectattr('rc', 'equalto', 0)
+        | map(attribute='stdout') | select('search', ':bin_t:')
+        | list | length == worker_host_serve_runtimes | length
+    fail_msg: >-
+      a runtime orca-worker.service can run is not labelled bin_t (matchpathcon -n and
+      ls -Z must both show bin_t); check the semanage fcontext rule and rerun restorecon;
+      no runtime was started and orca-worker.service was not installed
+    quiet: true
+
+- name: Run each worker server runtime as a service
   ansible.builtin.command:
     argv:
       - /usr/bin/systemd-run
@@ -99,20 +234,28 @@
       - --collect
       - -p
       - User=worker
-      - "{{ worker_host_serve_runtime }}"
+      - -p
+      - Group=worker
+      - -p
+      - NoNewPrivileges=yes
+      - "{{ item }}"
       - --version
-  register: worker_host_serve_service_run
+  loop: "{{ worker_host_serve_runtimes }}"
+  register: worker_host_serve_service_runs
   changed_when: false
   failed_when: false
 
-- name: Check the worker server runtime runs as a service
+- name: Check each worker server runtime runs as a service
   ansible.builtin.assert:
     that:
-      - worker_host_serve_service_run.rc == 0
-      - worker_host_serve_service_run.stdout is match('^v[0-9]+[.]')
+      - worker_host_serve_service_runs.results | length == worker_host_serve_runtimes | length
+      - >-
+        worker_host_serve_service_runs.results | selectattr('rc', 'equalto', 0)
+        | map(attribute='stdout') | select('match', '^v[0-9]+[.]')
+        | list | length == worker_host_serve_runtimes | length
     fail_msg: >-
-      the Orca server runtime did not start as worker in a systemd service; check its
-      SELinux label (ls -Z, expect bin_t) and read journalctl -u orca-worker; orca-worker.service was not installed
+      a runtime orca-worker.service can run did not start as worker in a systemd service;
+      read journalctl for the failed systemd-run unit; orca-worker.service was not installed
     quiet: true
 
 - name: Install the worker service unit

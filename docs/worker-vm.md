@@ -433,11 +433,25 @@ where files are labelled `var_lib_t`. SELinux does not let a systemd service exe
 `var_lib_t` files and does not log the denial, so the unit failed with 203/EXEC. The role
 installs `policycoreutils-python-utils` and `python3-libsemanage`, adds a persistent
 file-context rule with `semanage fcontext` (only when the local rule list does not
-already have it) that labels only `orcad-artifacts/*/runtimes/*/bin` as `bin_t`, runs
-`restorecon -R` on the artifacts tree after every runtime selection (so a new Orca
-version's runtime is labelled too), and runs the runtime with `--version` through
-`systemd-run` as `worker` before it installs the unit. The rest of `/var/lib/orca-worker`
-stays `var_lib_t`.
+already have it) that labels as `bin_t` both `orcad-artifacts/<platform>/runtimes/<node>/bin`
+and Orca 1.4.292's nested
+`orcad-artifacts/<platform>/orca-server-<version>-<platform>/runtimes/<node>/bin`, and
+configure removes the old one-level rule when it is still listed. It runs `restorecon -R`
+on the artifacts tree after every runtime selection (so a new Orca version's runtime is
+labelled too). The rest of `/var/lib/orca-worker` stays `var_lib_t`.
+
+`configure` reads every `*.conf` drop-in in
+`/etc/systemd/system/orca-worker.service.d` in filename order (it keeps them, for example
+the drop-in an Orca upgrade writes) and lists the resolved runtime plus every drop-in
+`ExecStart` runtime still in effect after an `ExecStart=` reset. It stops, before the
+unit is installed or restarted, when an entry is not a regular file, or a drop-in has a
+line ending in a backslash, a carriage return, a section other than `[Service]`, or a
+setting before its first `[Service]` line. Then configure checks, in this order: every
+listed runtime is a plain absolute path under
+`/var/lib/orca-worker/orca-serve/orcad-artifacts/`; after `restorecon`, `matchpathcon`
+and the file's own label (`ls -Z`) both show `bin_t`; only then it starts each runtime
+with `systemd-run` as `worker` (`User=worker`, `Group=worker`, `NoNewPrivileges=yes`,
+`--version`). Any failure stops configure before the unit is installed or restarted.
 
 ### Collecting results
 
