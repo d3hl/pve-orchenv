@@ -242,7 +242,7 @@
       - worker_host_serve_service_runs.results | length == worker_host_serve_runtimes | length
       - >-
         worker_host_serve_service_runs.results | selectattr('rc', 'equalto', 0)
-        | map(attribute='stdout') | select('match', '^v[0-9]+[.]')
+        | map(attribute='stdout') | select('match', '^v[0-9]+[.][0-9]+[.][0-9]+\\Z')
         | list | length == worker_host_serve_runtimes | length
     fail_msg: >-
       a runtime orca-worker.service can run did not start as worker in a systemd service;

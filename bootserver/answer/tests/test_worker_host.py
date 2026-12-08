@@ -1833,6 +1833,17 @@ def test_dropin_scanner_refuses_unsupported_locations(
     assert str(dropin) in str(error.value)
 
 
+def test_dropin_scanner_ignores_hidden_backups(dropin_scanner, systemd_paths):
+    roots, supported = systemd_paths
+    active = supported / "40-upgrade.conf"
+    active.write_text("[Service]\n")
+    (supported / ".40-upgrade.conf").write_text("hidden backup\n")
+    other = roots[1] / "service.d"
+    other.mkdir(parents=True)
+    (other / ".40-upgrade.conf").write_text("hidden backup\n")
+    assert [item["item"]["path"] for item in dropin_scanner.snapshot(roots, supported)] == [str(active)]
+
+
 @pytest.mark.parametrize("kind", ["folder", "symlink", "symlinked-directory"])
 def test_dropin_scanner_refuses_nonregular_conf(dropin_scanner, systemd_paths, kind):
     roots, supported = systemd_paths
@@ -2242,6 +2253,10 @@ def test_service_runs_runtime_before_unit():
     (label_results([(203, ""), (203, "")]), False),
     (label_results([(0, ""), (0, "")]), False),
     (label_results([(0, "v24.22.3"), (0, "not a Node version")]), False),
+    (label_results([(0, "v24.22.3"), (0, "v24.invalid")]), False),
+    (label_results([(0, "v24.22.3"), (0, "v24.22.3 extra")]), False),
+    (label_results([(0, "v24.22.3"), (0, "v24.22.3\nextra")]), False),
+    (label_results([(0, "v24.22.3"), (0, "v24.22.3-rc.1")]), False),
     (label_results([(1, "v24.22.3"), (0, "v24.22.3")]), False),
     (label_results([(0, "v24.22.3")]), False),
 ])

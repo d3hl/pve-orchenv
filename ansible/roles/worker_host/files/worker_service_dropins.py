@@ -34,6 +34,10 @@ def children(directory: Path) -> list[Path]:
         return []
 
 
+def is_dropin(path: Path) -> bool:
+    return not path.name.startswith(".") and path.name.endswith(".conf")
+
+
 def snapshot(unit_paths: list[Path], supported: Path) -> list[dict]:
     # Resolve aliases, including a link to the managed fragment before it exists.
     names = {SERVICE}
@@ -58,14 +62,14 @@ def snapshot(unit_paths: list[Path], supported: Path) -> list[dict]:
             directory = root / name
             if directory != supported:
                 for entry in children(directory):
-                    if entry.name.endswith(".conf"):
+                    if is_dropin(entry):
                         raise ValueError(f"unsupported worker drop-in: {entry}")
 
     if supported.is_symlink():
         raise ValueError(f"worker drop-in folder must not be a symlink: {supported}")
     result = []
     for entry in children(supported):
-        if not entry.name.endswith(".conf"):
+        if not is_dropin(entry):
             continue
         if not stat.S_ISREG(entry.lstat().st_mode):
             raise ValueError(f"worker drop-in must be a regular file: {entry}")
