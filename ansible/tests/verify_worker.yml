@@ -447,7 +447,7 @@
       changed_when: false
       failed_when: >-
         verify_opencode_model.rc != 0
-        or verify_opencode_model.stdout | trim != 'openrouter/deepseek/deepseek-v4.1-flash-1017'
+        or verify_opencode_model.stdout | trim != 'opencode-go/deepseek-v4.1-flash'
 
     - name: Check the worker git identity
       ansible.builtin.command:

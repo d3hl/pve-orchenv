@@ -354,11 +354,15 @@ unchanged). The distribution `python3` is Python 3.12 and provides venv.
 The role also links `/opt/orca-worker/bin/opencode2` to the pinned OpenCode binary, the
 command Orca's `opencode2` agent starts, and installs two root-owned `0644` configuration
 files inside worker-owned `0700` directories. `/var/lib/orca-worker/config/opencode/opencode.json`
-pins the model `openrouter/deepseek/deepseek-v4.1-flash-1017` and holds no credentials.
-`/var/lib/orca-worker/config/git/config` sets the commit identity
+pins the model `opencode-go/deepseek-v4.1-flash` (the OpenCode Go subscription) and holds
+no credentials. `/var/lib/orca-worker/config/git/config` sets the commit identity
 `contract-master DeepSeek worker <d3-worker@d3hl.invalid>` and adds no credential helper.
-The owner enters a capped OpenRouter key at activation, outside the role; the key never
-goes into this repository, the role or its templates.
+The owner stores an OpenCode Go service account key (not a personal key) at activation,
+outside the role: as `worker`, run `opencode2 auth login` and choose OpenCode. The key
+never goes into this repository, the role or its templates. Store it before
+`worker_action=configure`: without it OpenCode falls back to `opencode/big-pickle`
+without an error, and the live check reads only the configured model, so also confirm
+that `opencode2 models` lists `opencode-go/` models.
 
 ### Service
 

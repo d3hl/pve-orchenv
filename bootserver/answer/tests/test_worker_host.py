@@ -1136,11 +1136,17 @@ def test_opencode_config_pins_the_model():
     rendered = render("worker-opencode.json.j2")
     assert json.loads(rendered) == {
         "$schema": "https://opencode.ai/config.json",
-        "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        "model": "opencode-go/deepseek-v4.1-flash",
     }
     lowered = rendered.lower()
     for word in ("key", "token", "secret", "password"):
         assert word not in lowered, word
+
+
+def test_opencode_model_pin_is_opencode_go():
+    assert load_yaml(VARS_FILE)["worker_host_opencode_model"] == "opencode-go/deepseek-v4.1-flash"
+    for path in (VARS_FILE, VERIFY_WORKER, DOCS):
+        assert "openrouter" not in path.read_text().lower(), path
 
 
 def test_worker_git_identity():
@@ -2643,9 +2649,13 @@ def test_verify_runtime_config_checks():
         ],
         "Check the worker reads the pinned OpenCode model": [
             ("verify_opencode_model",
-             {"rc": 0, "stdout": "openrouter/deepseek/deepseek-v4.1-flash-1017\n"},
+             {"rc": 0, "stdout": "opencode-go/deepseek-v4.1-flash\n"},
              False),
+            ("verify_opencode_model", {"rc": 0, "stdout": "opencode/big-pickle"}, True),
             ("verify_opencode_model", {"rc": 0, "stdout": "openrouter/other"}, True),
+            ("verify_opencode_model",
+             {"rc": 0, "stdout": "opencode-go/deepseek-v4.1-flash-1017"},
+             True),
             ("verify_opencode_model", {"rc": 1, "stdout": ""}, True),
         ],
         "Check the worker git identity": [
@@ -2816,13 +2826,16 @@ def test_docs_cover_worker_runtime_config():
     for text in (
         "/opt/orca-worker/bin/opencode2",
         "/var/lib/orca-worker/config/opencode/opencode.json",
-        "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        "opencode-go/deepseek-v4.1-flash",
         "/var/lib/orca-worker/config/git/config",
         "d3-worker@d3hl.invalid",
-        "OpenRouter key",
+        "OpenCode Go service account key",
+        "`opencode2 auth login`",
+        "as `worker`",
     ):
         assert text in section, text
-    assert not re.search(r"OpenRouter key[^.]*(in|from) the role", section)
+    assert not re.search(r"OpenCode Go service account key[^.]*(in|from) the role", section)
+    assert "openrouter" not in section.lower()
 
 
 def test_docs_do_not_claim_selinux_confinement():
