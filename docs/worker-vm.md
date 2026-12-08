@@ -431,13 +431,19 @@ limits and reboot behaviour.
 The server runtime is unpacked under `/var/lib/orca-worker/orca-serve/orcad-artifacts/`,
 where files are labelled `var_lib_t`. SELinux does not let a systemd service execute
 `var_lib_t` files and does not log the denial, so the unit failed with 203/EXEC. The role
-installs `policycoreutils-python-utils` and `python3-libsemanage`, adds a persistent
-file-context rule with `semanage fcontext` (only when the local rule list does not
-already have it) that labels only `orcad-artifacts/*/runtimes/*/bin` as `bin_t`, runs
-`restorecon -R` on the artifacts tree after every runtime selection (so a new Orca
-version's runtime is labelled too), and runs the runtime with `--version` through
-`systemd-run` as `worker` before it installs the unit. The rest of `/var/lib/orca-worker`
-stays `var_lib_t`.
+installs `policycoreutils-python-utils` and `python3-libsemanage`, removes the older
+one-level `orcad-artifacts/*/runtimes/*/bin` rule when the local rule list has it, and adds
+a persistent file-context rule with `semanage fcontext` (only when the local rule list does
+not already have it) that labels only the runtime bin folders as `bin_t`: both
+`orcad-artifacts/<platform>/runtimes/<node>/bin` and Orca 1.4.292's
+`orcad-artifacts/<platform>/orca-server-<version>-<platform>/runtimes/<node>/bin`. It runs
+`restorecon -R` on the artifacts tree after every runtime selection (so a new Orca version's
+runtime is labelled too). After `restorecon`, for the resolved runtime and every runtime
+named by an `ExecStart` in `/etc/systemd/system/orca-worker.service.d/*.conf` (such as the
+Orca upgrade's drop-in, which configure keeps), configure requires `matchpathcon` and the
+file's own label (`ls -Z`) to show `bin_t` and the `systemd-run` start to succeed before it
+installs or restarts the unit; otherwise it fails. The rest of `/var/lib/orca-worker` stays
+`var_lib_t`.
 
 ### Collecting results
 
