@@ -1461,10 +1461,6 @@ NESTED_RUNTIME = (
     "node-a7ec1b37/bin/node"
 )
 DROPIN_DIR = "/etc/systemd/system/orca-worker.service.d"
-EFFECTIVE_EXEC_EXPRESSION = (
-    "{{ ([] if worker_host_serve_dropins.exec_start_reset else [worker_host_serve_runtime])"
-    " + worker_host_serve_dropins.exec_start }}"
-)
 
 
 def dropin_result(name, content):
@@ -1643,6 +1639,17 @@ def test_scanner_tasks_hide_output_and_are_checked():
         assert holds(arguments["that"], {register: {"rc": 1}}) is False
         fail_msg = render_text(arguments["fail_msg"], {register: {"stderr": "scan failed"}})
         assert fail_msg == "scan failed; orca-worker.service was not installed"
+        scan_error = (
+            "Cannot validate orca-worker.service configuration: worker drop-in "
+            "/etc/systemd/system/orca-worker.service.d/x.conf sets User, "
+            "which configure does not allow"
+        )
+        for scanner_output in (
+            {"stderr": "", "stdout": scan_error},
+            {"stderr": scan_error, "stdout": ""},
+        ):
+            fail_msg = render_text(arguments["fail_msg"], {register: scanner_output})
+            assert scan_error in fail_msg
 
 
 def test_service_lists_effective_execstart_from_the_scan():
@@ -2220,14 +2227,15 @@ CASE_RUNTIME = (
 
 
 def runtimes_of(result):
-    _, arguments, _ = service_task("Check the worker service has an effective ExecStart")
+    _, arguments, _ = service_task("List the effective worker ExecStart paths")
     worker_exec = render_text(
-        EFFECTIVE_EXEC_EXPRESSION,
+        arguments["worker_host_serve_exec"],
         {
             "worker_host_serve_runtime": WORKER_RUNTIME,
             "worker_host_serve_dropins": result,
         },
     )
+    _, arguments, _ = service_task("Check the worker service has an effective ExecStart")
     if not holds(arguments["that"], {"worker_host_serve_exec": worker_exec}):
         return None
     _, arguments, _ = service_task("List the runtimes the worker service can run")

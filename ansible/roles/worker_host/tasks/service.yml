@@ -68,7 +68,7 @@
   ansible.builtin.assert:
     that:
       - worker_host_serve_dropin_scan.rc == 0
-    fail_msg: "{{ worker_host_serve_dropin_scan.stderr | trim }}; orca-worker.service was not installed"
+    fail_msg: "{{ (worker_host_serve_dropin_scan.stderr | trim) or (worker_host_serve_dropin_scan.stdout | trim) }}; orca-worker.service was not installed"
     quiet: true
 
 - name: Record the worker service drop-in snapshot
@@ -251,7 +251,8 @@
   ansible.builtin.assert:
     that:
       - worker_host_serve_dropin_recheck.rc == 0
-    fail_msg: "{{ worker_host_serve_dropin_recheck.stderr | trim }}; orca-worker.service was not installed"
+    fail_msg: "{{ (worker_host_serve_dropin_recheck.stderr | trim)
+      or (worker_host_serve_dropin_recheck.stdout | trim) }}; orca-worker.service was not installed"
     quiet: true
 
 - name: Check worker service drop-ins are unchanged before installing
@@ -293,7 +294,7 @@
   ansible.builtin.assert:
     that:
       - worker_host_serve_dropin_loaded.rc == 0
-    fail_msg: "{{ worker_host_serve_dropin_loaded.stderr | trim }}; orca-worker.service was not installed"
+    fail_msg: "{{ (worker_host_serve_dropin_loaded.stderr | trim) or (worker_host_serve_dropin_loaded.stdout | trim) }}; orca-worker.service was not installed"
     quiet: true
 
 - name: Check worker service drop-ins are unchanged after reload
