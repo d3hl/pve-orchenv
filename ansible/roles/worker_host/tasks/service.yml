@@ -320,6 +320,7 @@
       ansible.builtin.command:
         argv:
           - /usr/bin/systemctl
+          - --no-reload
           - disable
           - orca-worker.service
       register: worker_host_serve_refused_disable
@@ -329,6 +330,11 @@
     - name: Stop the refused worker service
       ansible.builtin.command:
         argv:
+          # Bound only the client wait; systemd may still be running the stop job.
+          - /usr/bin/timeout
+          - --foreground
+          - --kill-after=5s
+          - 30s
           - /usr/bin/systemctl
           - stop
           - orca-worker.service
@@ -359,8 +365,13 @@
           {%- if rc != 0 -%}
           {%- set detail = [result.stderr | default('') | trim, result.stdout | default('') | trim]
             | select | first | default('no output', true) -%}
-          {%- set failed.entries = failed.entries
-            + ['systemctl ' ~ label ~ ' failed (rc ' ~ rc ~ '): ' ~ detail] -%}
+          {%- if label == 'stop' and rc in [124, 137] -%}
+          {%- set entry = 'systemctl stop wait timed out or was killed (rc ' ~ rc
+            ~ '); worker shutdown is unconfirmed: ' ~ detail -%}
+          {%- else -%}
+          {%- set entry = 'systemctl ' ~ label ~ ' failed (rc ' ~ rc ~ '): ' ~ detail -%}
+          {%- endif -%}
+          {%- set failed.entries = failed.entries + [entry] -%}
           {%- set failed.any = true -%}
           {%- endif -%}
           {%- endfor -%}

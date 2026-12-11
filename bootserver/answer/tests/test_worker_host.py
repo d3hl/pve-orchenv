@@ -1688,12 +1688,15 @@ LOADED_RESCUE = [
 LOADED_CLEANUP = [
     (
         "Disable the refused worker service",
-        ["/usr/bin/systemctl", "disable", "orca-worker.service"],
+        ["/usr/bin/systemctl", "--no-reload", "disable", "orca-worker.service"],
         "worker_host_serve_refused_disable",
     ),
     (
         "Stop the refused worker service",
-        ["/usr/bin/systemctl", "stop", "orca-worker.service"],
+        [
+            "/usr/bin/timeout", "--foreground", "--kill-after=5s", "30s",
+            "/usr/bin/systemctl", "stop", "orca-worker.service",
+        ],
         "worker_host_serve_refused_stop",
     ),
     (
@@ -1716,6 +1719,25 @@ def loaded_cleanup(**results):
 def loaded_report_message(variables):
     _, arguments, _ = service_task("Report the refused worker service")
     return render_text(arguments["msg"], variables)
+
+
+@pytest.mark.parametrize("rc", [124, 137])
+def test_loaded_service_refusal_reports_unconfirmed_shutdown(rc):
+    message = loaded_report_message(
+        {
+            **loaded_cleanup(
+                worker_host_serve_refused_stop={"rc": rc},
+                worker_host_serve_refused_reload={"rc": 1, "stderr": "Reload denied"},
+            ),
+            "ansible_failed_result": {"msg": "original refusal"},
+        }
+    )
+    assert message.startswith("original refusal; containment of orca-worker.service is incomplete:")
+    assert "worker shutdown is unconfirmed" in message
+    assert "systemctl daemon-reload failed (rc 1): Reload denied" in message
+    assert "systemctl stop failed" not in message
+    assert "was disabled and stopped" not in message
+    assert "check and stop orca-worker.service by hand" in message
 
 
 def test_loaded_service_refusal_disables_the_unit():
