@@ -473,8 +473,10 @@ are never written to the play output or logs. Before starting or restarting the
 worker, configure verifies that systemd loaded the managed unit, the same drop-in
 paths and the checked `ExecStart` paths, and checks the loaded unit's `User`,
 `Group`, `ExecStartPre`, `ExecStartPost` and `ExecReload` through `busctl`. If that
-loaded-unit check refuses, configure disables `orca-worker.service`, stops it if
-running, reloads systemd and fails saying so; fix the drop-in and rerun configure.
+loaded-unit check refuses, configure runs `systemctl disable`, `systemctl stop` and
+`systemctl daemon-reload` for `orca-worker.service` as separate steps that a unit
+load error cannot skip, then fails with a message that says whether all three worked
+or names each step that failed; fix the drop-in and rerun configure.
 If a drop-in changed instead, finish the upgrade or edit and rerun configure.
 
 ### Collecting results

@@ -314,22 +314,65 @@
         fail_msg: "worker service drop-ins changed during reload; rerun configure before starting the service"
         quiet: true
   rescue:
-    - name: Disable and stop the refused worker service
-      ansible.builtin.systemd_service:
-        name: orca-worker
-        enabled: false
-        state: stopped
+    # A unit with a load error still needs containment, so use systemctl commands
+    # that run independent of systemd_service's load-state precheck.
+    - name: Disable the refused worker service
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - disable
+          - orca-worker.service
+      register: worker_host_serve_refused_disable
+      failed_when: false
+      changed_when: worker_host_serve_refused_disable.rc == 0
+
+    - name: Stop the refused worker service
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - stop
+          - orca-worker.service
+      register: worker_host_serve_refused_stop
+      failed_when: false
+      changed_when: worker_host_serve_refused_stop.rc == 0
 
     - name: Reload systemd after disabling the worker service
-      ansible.builtin.systemd_service:
-        daemon_reload: true
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - daemon-reload
+      register: worker_host_serve_refused_reload
+      failed_when: false
+      changed_when: worker_host_serve_refused_reload.rc == 0
 
     - name: Report the refused worker service
       ansible.builtin.fail:
         msg: >-
-          {{ ansible_failed_result.msg | default('the loaded worker service check failed') }};
-          orca-worker.service was disabled and stopped and systemd was reloaded;
-          fix the drop-in and rerun configure
+          {%- set steps = [
+            ('disable', worker_host_serve_refused_disable | default({})),
+            ('stop', worker_host_serve_refused_stop | default({})),
+            ('daemon-reload', worker_host_serve_refused_reload | default({}))
+          ] -%}
+          {%- set failed = namespace(entries=[], any=false) -%}
+          {%- for label, result in steps -%}
+          {%- set rc = result.rc | default(1) -%}
+          {%- if rc != 0 -%}
+          {%- set detail = [result.stderr | default('') | trim, result.stdout | default('') | trim]
+            | select | first | default('no output', true) -%}
+          {%- set failed.entries = failed.entries
+            + ['systemctl ' ~ label ~ ' failed (rc ' ~ rc ~ '): ' ~ detail] -%}
+          {%- set failed.any = true -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- set contained = 'orca-worker.service was disabled and stopped and systemd was reloaded' -%}
+          {%- set manual = 'check and stop orca-worker.service by hand, then fix the drop-in and rerun configure' -%}
+          {%- if failed.any -%}
+          {%- set outcome = 'containment of orca-worker.service is incomplete: '
+            ~ (failed.entries | join('; ')) ~ '; ' ~ manual -%}
+          {%- else -%}
+          {%- set outcome = contained ~ '; fix the drop-in and rerun configure' -%}
+          {%- endif -%}
+          {{ ansible_failed_result.msg | default('the loaded worker service check failed') }}; {{ outcome }}
 
 - name: Start or restart the worker service
   ansible.builtin.systemd_service:

@@ -1553,7 +1553,8 @@ SERVICE_TASKS = [
     "Read the worker drop-ins and verify the loaded service",
     "Check the loaded worker service passed",
     "Check worker service drop-ins are unchanged after reload",
-    "Disable and stop the refused worker service",
+    "Disable the refused worker service",
+    "Stop the refused worker service",
     "Reload systemd after disabling the worker service",
     "Report the refused worker service",
     "Start or restart the worker service",
@@ -1679,10 +1680,42 @@ LOADED_BLOCK = [
     "Check worker service drop-ins are unchanged after reload",
 ]
 LOADED_RESCUE = [
-    "Disable and stop the refused worker service",
+    "Disable the refused worker service",
+    "Stop the refused worker service",
     "Reload systemd after disabling the worker service",
     "Report the refused worker service",
 ]
+LOADED_CLEANUP = [
+    (
+        "Disable the refused worker service",
+        ["/usr/bin/systemctl", "disable", "orca-worker.service"],
+        "worker_host_serve_refused_disable",
+    ),
+    (
+        "Stop the refused worker service",
+        ["/usr/bin/systemctl", "stop", "orca-worker.service"],
+        "worker_host_serve_refused_stop",
+    ),
+    (
+        "Reload systemd after disabling the worker service",
+        ["/usr/bin/systemctl", "daemon-reload"],
+        "worker_host_serve_refused_reload",
+    ),
+]
+
+
+def loaded_cleanup(**results):
+    """Build the three cleanup registers, all successful unless overridden."""
+    variables = {}
+    for _, _, register in LOADED_CLEANUP:
+        variables[register] = {"rc": 0, "stdout": "", "stderr": ""}
+    variables.update(results)
+    return variables
+
+
+def loaded_report_message(variables):
+    _, arguments, _ = service_task("Report the refused worker service")
+    return render_text(arguments["msg"], variables)
 
 
 def test_loaded_service_refusal_disables_the_unit():
@@ -1701,21 +1734,93 @@ def test_loaded_service_refusal_disables_the_unit():
     for child in block + task["rescue"]:
         for key in ("notify", "ignore_errors", "when"):
             assert key not in child, (child["name"], key)
-    module, arguments, _ = service_task("Disable and stop the refused worker service")
-    assert module == "ansible.builtin.systemd_service"
-    assert arguments == {"name": "orca-worker", "enabled": False, "state": "stopped"}
-    module, arguments, _ = service_task("Reload systemd after disabling the worker service")
-    assert module == "ansible.builtin.systemd_service"
-    assert arguments == {"daemon_reload": True}
-    module, arguments, _ = service_task("Report the refused worker service")
-    assert module == "ansible.builtin.fail"
-    message = render_text(arguments["msg"], {"ansible_failed_result": {"msg": "X"}})
-    assert message.startswith("X; orca-worker.service was disabled and stopped")
-    assert "was not installed" not in message
-    message = render_text(arguments["msg"], {})
-    assert message.startswith(
-        "the loaded worker service check failed; orca-worker.service was disabled and stopped"
+        assert "ansible.builtin.systemd_service" not in child, child["name"]
+        assert "ansible.builtin.service" not in child, child["name"]
+    for name, argv, register in LOADED_CLEANUP:
+        module, arguments, cleanup = service_task(name)
+        assert module == "ansible.builtin.command"
+        assert arguments == {"argv": argv}
+        assert cleanup.get("register") == register
+        assert cleanup.get("failed_when") is False
+        assert cleanup.get("changed_when") == f"{register}.rc == 0"
+    assert service_task("Report the refused worker service")[0] == "ansible.builtin.fail"
+
+    messages = []
+    message = loaded_report_message(
+        {**loaded_cleanup(), "ansible_failed_result": {"msg": "X"}}
     )
+    assert message.startswith("X; orca-worker.service was disabled and stopped and systemd was reloaded")
+    messages.append(message)
+
+    message = loaded_report_message(
+        {
+            **loaded_cleanup(
+                worker_host_serve_refused_disable={
+                    "rc": 1,
+                    "stderr": "Failed to disable unit: Access denied\n",
+                    "stdout": "",
+                }
+            ),
+            "ansible_failed_result": {"msg": "X"},
+        }
+    )
+    assert message.startswith("X; containment of orca-worker.service is incomplete:")
+    assert "systemctl disable failed (rc 1): Failed to disable unit: Access denied" in message
+    assert "was disabled and stopped" not in message
+    messages.append(message)
+
+    message = loaded_report_message(
+        {
+            **loaded_cleanup(
+                worker_host_serve_refused_stop={"rc": 5, "stderr": "", "stdout": "Job failed\n"}
+            ),
+            "ansible_failed_result": {"msg": "X"},
+        }
+    )
+    assert "systemctl stop failed (rc 5): Job failed" in message
+    assert "was disabled and stopped" not in message
+    messages.append(message)
+
+    message = loaded_report_message(
+        {
+            **loaded_cleanup(worker_host_serve_refused_reload={"rc": 1}),
+            "ansible_failed_result": {"msg": "X"},
+        }
+    )
+    assert "systemctl daemon-reload failed (rc 1): no output" in message
+    assert "was disabled and stopped" not in message
+    messages.append(message)
+
+    message = loaded_report_message(
+        {
+            **loaded_cleanup(
+                worker_host_serve_refused_disable={"rc": 1, "stderr": "denied\n", "stdout": ""},
+                worker_host_serve_refused_stop={"rc": 2, "stderr": "", "stdout": "stopped badly\n"},
+                worker_host_serve_refused_reload={"rc": 3},
+            ),
+            "ansible_failed_result": {"msg": "X"},
+        }
+    )
+    assert "systemctl disable failed (rc 1): denied" in message
+    assert "systemctl stop failed (rc 2): stopped badly" in message
+    assert "systemctl daemon-reload failed (rc 3): no output" in message
+    assert "was disabled and stopped" not in message
+    messages.append(message)
+
+    missing = loaded_cleanup()
+    del missing["worker_host_serve_refused_stop"]
+    missing["ansible_failed_result"] = {"msg": "X"}
+    message = loaded_report_message(missing)
+    assert "systemctl stop failed (rc 1): no output" in message
+    assert "was disabled and stopped" not in message
+    messages.append(message)
+
+    message = loaded_report_message(loaded_cleanup())
+    assert message.startswith("the loaded worker service check failed")
+    messages.append(message)
+
+    for message in messages:
+        assert "was not installed" not in message
 
 
 def test_service_lists_effective_execstart_from_the_scan():
@@ -2565,7 +2670,8 @@ def test_service_check_changes_nothing():
         assert "notify" not in task, task.get("name")
     reads = [(module, arguments, task) for module, arguments, task in tasks
              if module in ("ansible.builtin.command", "ansible.builtin.shell")]
-    assert len(reads) == 9
+    assert len(reads) == 12
+    cleanup_names = {name for name, _, _ in LOADED_CLEANUP}
     assert {task.get("name") for _, _, task in reads} == {
         "Resolve the worker server runtime",
         "Read the local SELinux file context rules",
@@ -2576,8 +2682,11 @@ def test_service_check_changes_nothing():
         "Read the label of each worker server runtime",
         "Run each worker server runtime as a service",
         "Read the worker service state",
-    }
+    } | cleanup_names
     for _, _, task in reads:
+        if task.get("name") in cleanup_names:
+            assert task["changed_when"].endswith(".rc == 0")
+            continue
         if task.get("name") not in (
             "Remove the old worker server runtime rule",
             "Label the worker server runtime bin_t",
