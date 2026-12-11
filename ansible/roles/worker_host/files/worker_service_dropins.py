@@ -113,7 +113,7 @@ def snapshot(unit_paths: list[Path], supported: Path, owner: int = 0) -> dict:
         except UnicodeDecodeError as exc:
             raise ValueError(f"worker drop-in must be valid UTF-8: {entry}") from exc
         if dropin_syntax_problem(text):
-            raise ValueError(f"{entry} {SYNTAX_EXPLANATION}; orca-worker.service was not installed")
+            raise ValueError(f"{entry} {SYNTAX_EXPLANATION}")
         for line in text.splitlines():
             setting = re.match(
                 r"[ \t]*(User|Group|ExecStartPre|ExecStartPost|ExecReload)[ \t]*=[ \t]*(.*?)[ \t]*$",

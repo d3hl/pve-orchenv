@@ -441,8 +441,8 @@ all-files rule. It runs `restorecon -R` on the artifacts tree after every runtim
 selection so a new Orca version's runtime is labelled too. The rest of `/var/lib/orca-worker` stays `var_lib_t`.
 
 `configure` keeps Orca's upgrade drop-ins and reads each `*.conf` in
-`/etc/systemd/system/orca-worker.service.d` in filename order. Each entry must
-be a regular file owned by root that group and others cannot write. It refuses worker
+`/etc/systemd/system/orca-worker.service.d` in filename order. Each drop-in must be
+a root-owned regular file that group and others cannot write. It refuses worker
 drop-ins in other systemd locations, including `/run`, dash-prefix, alias and
 service-wide drop-in directories. It also refuses lines ending in a backslash,
 a carriage return or other unsupported control characters, sections other than
@@ -452,8 +452,10 @@ is an error.
 
 A drop-in that sets `User=` or `Group=` to anything but `worker`, or that sets
 `ExecStartPre=`, `ExecStartPost=` or `ExecReload=`, is refused with a message
-naming the file and the setting. Configure does not start or restart the service
-when any of these checks fails.
+naming the file and the setting. The refusal message shows the scanner's text
+whether it arrives on stdout or stderr, including over SSH where stderr also
+carries the connection-close notice. Configure does not start or restart the
+service when any of these checks fails.
 
 Configure checks the resolved runtime and each effective `ExecStart` runtime
 in this order. Each must be a plain absolute path under
@@ -470,9 +472,10 @@ the parsed `ExecStart` paths, and its tasks run with `no_log`, so drop-in conten
 are never written to the play output or logs. Before starting or restarting the
 worker, configure verifies that systemd loaded the managed unit, the same drop-in
 paths and the checked `ExecStart` paths, and checks the loaded unit's `User`,
-`Group`, `ExecStartPre`, `ExecStartPost` and `ExecReload` through `busctl`. If a
-drop-in changes or the loaded identity differs, finish the upgrade or edit and
-rerun configure.
+`Group`, `ExecStartPre`, `ExecStartPost` and `ExecReload` through `busctl`. If that
+loaded-unit check refuses, configure disables `orca-worker.service`, stops it if
+running, reloads systemd and fails saying so; fix the drop-in and rerun configure.
+If a drop-in changed instead, finish the upgrade or edit and rerun configure.
 
 ### Collecting results
 

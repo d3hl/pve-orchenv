@@ -221,14 +221,8 @@ def module_of(task):
 
 
 def tasks_of(path):
-    """Flatten blocks; yield (module, arguments, task) for every task."""
-    for task in load_yaml(path) or []:
-        if "block" in task:
-            yield "block", task["block"], task
-            yield from _flatten(task["block"])
-        else:
-            module, arguments = module_of(task)
-            yield module, arguments, task
+    """Flatten blocks and their rescue/always tasks; yield (module, arguments, task)."""
+    yield from _flatten(load_yaml(path) or [])
 
 
 def _flatten(tasks):
@@ -236,6 +230,8 @@ def _flatten(tasks):
         if "block" in task:
             yield "block", task["block"], task
             yield from _flatten(task["block"])
+            yield from _flatten(task.get("rescue") or [])
+            yield from _flatten(task.get("always") or [])
         else:
             module, arguments = module_of(task)
             yield module, arguments, task
@@ -1553,9 +1549,13 @@ SERVICE_TASKS = [
     "Install the worker service unit",
     "Enable the worker service",
     "Reload systemd",
+    "Verify the loaded worker service",
     "Read the worker drop-ins and verify the loaded service",
     "Check the loaded worker service passed",
     "Check worker service drop-ins are unchanged after reload",
+    "Disable and stop the refused worker service",
+    "Reload systemd after disabling the worker service",
+    "Report the refused worker service",
     "Start or restart the worker service",
     "Run any pending worker service restart",
     "Wait for the worker server listener",
@@ -1607,23 +1607,33 @@ SCANNER_TASKS = [
         "Read the worker service drop-ins",
         "worker_host_serve_dropin_scan",
         "Check the worker service drop-in scan passed",
+        "; orca-worker.service was not installed",
     ),
     (
         "Re-read the worker service drop-ins before installing",
         "worker_host_serve_dropin_recheck",
         "Check the worker service drop-in re-read passed",
+        "; orca-worker.service was not installed",
     ),
     (
         "Read the worker drop-ins and verify the loaded service",
         "worker_host_serve_dropin_loaded",
         "Check the loaded worker service passed",
+        "; orca-worker.service failed the loaded-unit check",
     ),
 ]
+
+SCAN_ERROR = (
+    "Cannot validate orca-worker.service configuration: worker drop-in "
+    "/etc/systemd/system/orca-worker.service.d/x.conf sets User, "
+    "which configure does not allow"
+)
+SSH_CLOSE = "Shared connection to 192.0.2.20 closed.\r\n"
 
 
 def test_scanner_tasks_hide_output_and_are_checked():
     names = [task.get("name") for _, _, task in tasks_of(TASKS / "service.yml")]
-    for scan_name, register, checked_name in SCANNER_TASKS:
+    for scan_name, register, checked_name, _ in SCANNER_TASKS:
         module, arguments, task = service_task(scan_name)
         assert module == "ansible.builtin.script"
         assert task.get("register") == register
@@ -1637,19 +1647,75 @@ def test_scanner_tasks_hide_output_and_are_checked():
         assert f"{register}.rc == 0" in arguments["that"]
         assert holds(arguments["that"], {register: {"rc": 0}}) is True
         assert holds(arguments["that"], {register: {"rc": 1}}) is False
-        fail_msg = render_text(arguments["fail_msg"], {register: {"stderr": "scan failed"}})
-        assert fail_msg == "scan failed; orca-worker.service was not installed"
-        scan_error = (
-            "Cannot validate orca-worker.service configuration: worker drop-in "
-            "/etc/systemd/system/orca-worker.service.d/x.conf sets User, "
-            "which configure does not allow"
-        )
-        for scanner_output in (
-            {"stderr": "", "stdout": scan_error},
-            {"stderr": scan_error, "stdout": ""},
-        ):
-            fail_msg = render_text(arguments["fail_msg"], {register: scanner_output})
-            assert scan_error in fail_msg
+
+
+@pytest.mark.parametrize(("scan_name", "register", "checked_name", "suffix"), SCANNER_TASKS)
+def test_scanner_refusal_messages_are_readable(scan_name, register, checked_name, suffix):
+    _, arguments, _ = service_task(checked_name)
+    fail_msg = arguments["fail_msg"]
+    message = render_text(fail_msg, {register: {"stderr": "", "stdout": SCAN_ERROR}})
+    assert SCAN_ERROR in message
+    assert message.endswith(suffix)
+    message = render_text(fail_msg, {register: {"stderr": SCAN_ERROR, "stdout": ""}})
+    assert SCAN_ERROR in message
+    assert message.endswith(suffix)
+    message = render_text(
+        fail_msg,
+        {register: {"stderr": SSH_CLOSE, "stdout": SCAN_ERROR + "\r\n"}},
+    )
+    assert SCAN_ERROR in message
+    assert not message.startswith("Shared connection")
+    assert message.endswith(suffix)
+    message = render_text(fail_msg, {register: {"stderr": "", "stdout": ""}})
+    assert "the drop-in scanner printed nothing" in message
+    assert message.endswith(suffix)
+    if "loaded-unit" in suffix:
+        assert "was not installed" not in message
+
+
+LOADED_BLOCK = [
+    "Read the worker drop-ins and verify the loaded service",
+    "Check the loaded worker service passed",
+    "Check worker service drop-ins are unchanged after reload",
+]
+LOADED_RESCUE = [
+    "Disable and stop the refused worker service",
+    "Reload systemd after disabling the worker service",
+    "Report the refused worker service",
+]
+
+
+def test_loaded_service_refusal_disables_the_unit():
+    module, block, task = service_task("Verify the loaded worker service")
+    assert module == "block"
+    assert [child["name"] for child in block] == LOADED_BLOCK
+    assert [child["name"] for child in task["rescue"]] == LOADED_RESCUE
+    names = [task.get("name") for _, _, task in tasks_of(TASKS / "service.yml")]
+    assert (
+        names.index("Reload systemd")
+        < names.index("Verify the loaded worker service")
+        < names.index("Start or restart the worker service")
+    )
+    positions = [names.index(name) for name in LOADED_BLOCK + LOADED_RESCUE]
+    assert positions == sorted(positions)
+    for child in block + task["rescue"]:
+        for key in ("notify", "ignore_errors", "when"):
+            assert key not in child, (child["name"], key)
+    module, arguments, _ = service_task("Disable and stop the refused worker service")
+    assert module == "ansible.builtin.systemd_service"
+    assert arguments == {"name": "orca-worker", "enabled": False, "state": "stopped"}
+    module, arguments, _ = service_task("Reload systemd after disabling the worker service")
+    assert module == "ansible.builtin.systemd_service"
+    assert arguments == {"daemon_reload": True}
+    module, arguments, _ = service_task("Report the refused worker service")
+    assert module == "ansible.builtin.fail"
+    message = render_text(arguments["msg"], {"ansible_failed_result": {"msg": "X"}})
+    assert message.startswith("X; orca-worker.service was disabled and stopped")
+    assert "was not installed" not in message
+    message = render_text(arguments["msg"], {})
+    assert message.startswith(
+        "the loaded worker service check failed; orca-worker.service was disabled and stopped"
+    )
 
 
 def test_service_lists_effective_execstart_from_the_scan():
@@ -2175,6 +2241,7 @@ def test_dropin_scanner_checks_only_plain_service_settings(
         with pytest.raises(ValueError) as error:
             dropin_scanner.snapshot(roots, supported, owner=os.getuid())
         assert str(dropin) in str(error.value)
+        assert "was not installed" not in str(error.value)
 
 
 def test_dropin_scanner_refuses_invalid_utf8(dropin_scanner, systemd_paths):

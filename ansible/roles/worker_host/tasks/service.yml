@@ -68,7 +68,10 @@
   ansible.builtin.assert:
     that:
       - worker_host_serve_dropin_scan.rc == 0
-    fail_msg: "{{ (worker_host_serve_dropin_scan.stderr | trim) or (worker_host_serve_dropin_scan.stdout | trim) }}; orca-worker.service was not installed"
+    fail_msg: >-
+      {{ ([worker_host_serve_dropin_scan.stdout | default('') | trim,
+      worker_host_serve_dropin_scan.stderr | default('') | trim] | select | join('; '))
+      or 'the drop-in scanner printed nothing' }}; orca-worker.service was not installed
     quiet: true
 
 - name: Record the worker service drop-in snapshot
@@ -251,8 +254,10 @@
   ansible.builtin.assert:
     that:
       - worker_host_serve_dropin_recheck.rc == 0
-    fail_msg: "{{ (worker_host_serve_dropin_recheck.stderr | trim)
-      or (worker_host_serve_dropin_recheck.stdout | trim) }}; orca-worker.service was not installed"
+    fail_msg: >-
+      {{ ([worker_host_serve_dropin_recheck.stdout | default('') | trim,
+      worker_host_serve_dropin_recheck.stderr | default('') | trim] | select | join('; '))
+      or 'the drop-in scanner printed nothing' }}; orca-worker.service was not installed
     quiet: true
 
 - name: Check worker service drop-ins are unchanged before installing
@@ -281,28 +286,50 @@
   ansible.builtin.systemd_service:
     daemon_reload: true
 
-- name: Read the worker drop-ins and verify the loaded service
-  ansible.builtin.script:
-    cmd: "worker_service_dropins.py {{ worker_host_serve_exec | to_json | quote }}"
-    executable: /usr/bin/python3
-  register: worker_host_serve_dropin_loaded
-  changed_when: false
-  failed_when: false
-  no_log: true
+- name: Verify the loaded worker service
+  block:
+    - name: Read the worker drop-ins and verify the loaded service
+      ansible.builtin.script:
+        cmd: "worker_service_dropins.py {{ worker_host_serve_exec | to_json | quote }}"
+        executable: /usr/bin/python3
+      register: worker_host_serve_dropin_loaded
+      changed_when: false
+      failed_when: false
+      no_log: true
 
-- name: Check the loaded worker service passed
-  ansible.builtin.assert:
-    that:
-      - worker_host_serve_dropin_loaded.rc == 0
-    fail_msg: "{{ (worker_host_serve_dropin_loaded.stderr | trim) or (worker_host_serve_dropin_loaded.stdout | trim) }}; orca-worker.service was not installed"
-    quiet: true
+    - name: Check the loaded worker service passed
+      ansible.builtin.assert:
+        that:
+          - worker_host_serve_dropin_loaded.rc == 0
+        fail_msg: >-
+          {{ ([worker_host_serve_dropin_loaded.stdout | default('') | trim,
+          worker_host_serve_dropin_loaded.stderr | default('') | trim] | select | join('; '))
+          or 'the drop-in scanner printed nothing' }}; orca-worker.service failed the loaded-unit check
+        quiet: true
 
-- name: Check worker service drop-ins are unchanged after reload
-  ansible.builtin.assert:
-    that:
-      - worker_host_serve_dropin_loaded.stdout | from_json == worker_host_serve_dropins
-    fail_msg: "worker service drop-ins changed during reload; rerun configure before starting the service"
-    quiet: true
+    - name: Check worker service drop-ins are unchanged after reload
+      ansible.builtin.assert:
+        that:
+          - worker_host_serve_dropin_loaded.stdout | from_json == worker_host_serve_dropins
+        fail_msg: "worker service drop-ins changed during reload; rerun configure before starting the service"
+        quiet: true
+  rescue:
+    - name: Disable and stop the refused worker service
+      ansible.builtin.systemd_service:
+        name: orca-worker
+        enabled: false
+        state: stopped
+
+    - name: Reload systemd after disabling the worker service
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Report the refused worker service
+      ansible.builtin.fail:
+        msg: >-
+          {{ ansible_failed_result.msg | default('the loaded worker service check failed') }};
+          orca-worker.service was disabled and stopped and systemd was reloaded;
+          fix the drop-in and rerun configure
 
 - name: Start or restart the worker service
   ansible.builtin.systemd_service:
