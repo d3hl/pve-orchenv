@@ -61,36 +61,25 @@
     executable: /usr/bin/python3
   register: worker_host_serve_dropin_scan
   changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Check the worker service drop-in scan passed
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_dropin_scan.rc == 0
+    fail_msg: "{{ worker_host_serve_dropin_scan.stderr | trim }}; orca-worker.service was not installed"
+    quiet: true
 
 - name: Record the worker service drop-in snapshot
   ansible.builtin.set_fact:
     worker_host_serve_dropins: "{{ worker_host_serve_dropin_scan.stdout | from_json }}"
 
-- name: Check each worker service drop-in uses only plain Service settings
-  ansible.builtin.assert:
-    that:
-      - item.content | b64decode is not search('[\x00-\x08\x0b-\x1f\x7f]')
-      - item.content | b64decode is not search('(?m)\\\\[ \t]*$')
-      - item.content | b64decode is not search('(?m)^[ \t]*\[(?!Service\][ \t]*$)')
-      - item.content | b64decode is match('(?:[ \t]*(?:[#;][^\n]*)?\n)*(?:[ \t]*\[Service\]|[ \t]*(?:[#;][^\n]*)?\Z)')
-      - item.content | b64decode is not search('(?m)^[ \t]*ExecStart[ \t]*=(?:[^\n]*[ \t])?;(?=[ \t]|$)')
-    fail_msg: >-
-      {{ item.item.path }} has a line ending in a backslash, an unsupported control character, a section
-      other than [Service], a setting before its first [Service] line or a multi-command
-      ExecStart line, which configure cannot read reliably; orca-worker.service was not installed
-    quiet: true
-  loop: "{{ worker_host_serve_dropins }}"
-  loop_control:
-    label: "{{ item.item.path }}"
-
 - name: List the effective worker ExecStart paths
   ansible.builtin.set_fact:
     worker_host_serve_exec: >-
-      {%- set lines = worker_host_serve_dropins | sort(attribute='item.path', case_sensitive=true)
-      | map(attribute='content') | map('b64decode') | join('\n') -%}
-      {%- set after_reset = lines | regex_replace('(?ms)\A.*^[ \t]*ExecStart[ \t]*=[ \t]*(?:\n|\Z)', '') -%}
-      {{ ([worker_host_serve_runtime] if lines == after_reset else [])
-      + (after_reset | regex_findall('(?m)^[ \t]*ExecStart[ \t]*=[ \t]*(\S+)')) }}
+      {{ ([] if worker_host_serve_dropins.exec_start_reset else [worker_host_serve_runtime])
+      + worker_host_serve_dropins.exec_start }}
 
 - name: Check the worker service has an effective ExecStart
   ansible.builtin.assert:
@@ -255,6 +244,15 @@
     executable: /usr/bin/python3
   register: worker_host_serve_dropin_recheck
   changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Check the worker service drop-in re-read passed
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_dropin_recheck.rc == 0
+    fail_msg: "{{ worker_host_serve_dropin_recheck.stderr | trim }}; orca-worker.service was not installed"
+    quiet: true
 
 - name: Check worker service drop-ins are unchanged before installing
   ansible.builtin.assert:
@@ -288,6 +286,15 @@
     executable: /usr/bin/python3
   register: worker_host_serve_dropin_loaded
   changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Check the loaded worker service passed
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_dropin_loaded.rc == 0
+    fail_msg: "{{ worker_host_serve_dropin_loaded.stderr | trim }}; orca-worker.service was not installed"
+    quiet: true
 
 - name: Check worker service drop-ins are unchanged after reload
   ansible.builtin.assert:
