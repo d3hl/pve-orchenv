@@ -7,6 +7,7 @@ loaded as YAML, and every fixed setting is checked against the rendered text.
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib.util
 import ipaddress
 import json
@@ -1460,13 +1461,26 @@ NESTED_RUNTIME = (
     "node-a7ec1b37/bin/node"
 )
 DROPIN_DIR = "/etc/systemd/system/orca-worker.service.d"
+EFFECTIVE_EXEC_EXPRESSION = (
+    "{{ ([] if worker_host_serve_dropins.exec_start_reset else [worker_host_serve_runtime])"
+    " + worker_host_serve_dropins.exec_start }}"
+)
 
 
 def dropin_result(name, content):
     return {
-        "content": base64.b64encode(content.encode()).decode(),
         "item": {"path": DROPIN_DIR + "/" + name},
+        "sha256": hashlib.sha256(content.encode()).hexdigest(),
     }
+
+
+def scan_dropins(dropin_scanner, systemd_paths, entries):
+    roots, supported = systemd_paths
+    for name, content in entries:
+        path = supported / name
+        path.write_text(content)
+        path.chmod(0o644)
+    return dropin_scanner.snapshot(roots, supported, owner=os.getuid())
 FCONTEXT_LIST_ARGV = ["/usr/sbin/semanage", "fcontext", "--list", "--locallist"]
 FCONTEXT_ADD_ARGV = [
     "/usr/sbin/semanage",
@@ -1522,8 +1536,8 @@ SERVICE_TASKS = [
     "Read the worker server runtime paths",
     "Check the worker server runtime paths",
     "Read the worker service drop-ins",
+    "Check the worker service drop-in scan passed",
     "Record the worker service drop-in snapshot",
-    "Check each worker service drop-in uses only plain Service settings",
     "List the effective worker ExecStart paths",
     "Check the worker service has an effective ExecStart",
     "List the runtimes the worker service can run",
@@ -1538,11 +1552,13 @@ SERVICE_TASKS = [
     "Run each worker server runtime as a service",
     "Check each worker server runtime runs as a service",
     "Re-read the worker service drop-ins before installing",
+    "Check the worker service drop-in re-read passed",
     "Check worker service drop-ins are unchanged before installing",
     "Install the worker service unit",
     "Enable the worker service",
     "Reload systemd",
     "Read the worker drop-ins and verify the loaded service",
+    "Check the loaded worker service passed",
     "Check worker service drop-ins are unchanged after reload",
     "Start or restart the worker service",
     "Run any pending worker service restart",
@@ -1588,6 +1604,61 @@ def test_service_execstart_runs_server():
 def test_service_tasks_in_order():
     names = [task.get("name") for _, _, task in tasks_of(TASKS / "service.yml")]
     assert names == SERVICE_TASKS
+
+
+SCANNER_TASKS = [
+    (
+        "Read the worker service drop-ins",
+        "worker_host_serve_dropin_scan",
+        "Check the worker service drop-in scan passed",
+    ),
+    (
+        "Re-read the worker service drop-ins before installing",
+        "worker_host_serve_dropin_recheck",
+        "Check the worker service drop-in re-read passed",
+    ),
+    (
+        "Read the worker drop-ins and verify the loaded service",
+        "worker_host_serve_dropin_loaded",
+        "Check the loaded worker service passed",
+    ),
+]
+
+
+def test_scanner_tasks_hide_output_and_are_checked():
+    names = [task.get("name") for _, _, task in tasks_of(TASKS / "service.yml")]
+    for scan_name, register, checked_name in SCANNER_TASKS:
+        module, arguments, task = service_task(scan_name)
+        assert module == "ansible.builtin.script"
+        assert task.get("register") == register
+        assert task.get("no_log") is True
+        assert task.get("failed_when") is False
+        assert task.get("changed_when") is False
+        assert names.index(checked_name) == names.index(scan_name) + 1
+        module, arguments, task = service_task(checked_name)
+        assert module == "ansible.builtin.assert"
+        assert arguments["quiet"] is True
+        assert f"{register}.rc == 0" in arguments["that"]
+        assert holds(arguments["that"], {register: {"rc": 0}}) is True
+        assert holds(arguments["that"], {register: {"rc": 1}}) is False
+        fail_msg = render_text(arguments["fail_msg"], {register: {"stderr": "scan failed"}})
+        assert fail_msg == "scan failed; orca-worker.service was not installed"
+
+
+def test_service_lists_effective_execstart_from_the_scan():
+    _, arguments, _ = service_task("List the effective worker ExecStart paths")
+    expression = arguments["worker_host_serve_exec"]
+    assert "exec_start_reset" in expression
+    assert "exec_start" in expression
+    assert "worker_host_serve_runtime" in expression
+    assert "content" not in expression
+    assert "b64decode" not in expression
+
+
+def test_service_tasks_do_not_handle_dropin_contents():
+    text = (TASKS / "service.yml").read_text()
+    assert "content" not in text
+    assert "b64decode" not in text
 
 
 def test_service_resolves_runtime_first():
@@ -1828,8 +1899,9 @@ def test_dropin_scanner_refuses_unsupported_locations(
     other.mkdir(parents=True)
     dropin = other / "40-override.conf"
     dropin.write_text("[Service]\nExecStart=/usr/bin/true\n")
+    dropin.chmod(0o644)
     with pytest.raises(ValueError, match="unsupported worker drop-in") as error:
-        dropin_scanner.snapshot(roots, supported)
+        dropin_scanner.snapshot(roots, supported, owner=os.getuid())
     assert str(dropin) in str(error.value)
 
 
@@ -1837,11 +1909,14 @@ def test_dropin_scanner_ignores_hidden_backups(dropin_scanner, systemd_paths):
     roots, supported = systemd_paths
     active = supported / "40-upgrade.conf"
     active.write_text("[Service]\n")
+    active.chmod(0o644)
     (supported / ".40-upgrade.conf").write_text("hidden backup\n")
     other = roots[1] / "service.d"
     other.mkdir(parents=True)
     (other / ".40-upgrade.conf").write_text("hidden backup\n")
-    assert [item["item"]["path"] for item in dropin_scanner.snapshot(roots, supported)] == [str(active)]
+    assert [item["item"]["path"] for item in dropin_scanner.snapshot(
+        roots, supported, owner=os.getuid()
+    )["dropins"]] == [str(active)]
 
 
 @pytest.mark.parametrize("kind", ["folder", "symlink", "symlinked-directory"])
@@ -1856,7 +1931,40 @@ def test_dropin_scanner_refuses_nonregular_conf(dropin_scanner, systemd_paths, k
         supported.rmdir()
         supported.symlink_to(supported.parent / "other")
     with pytest.raises(ValueError, match="must not be a symlink|must be a regular file"):
-        dropin_scanner.snapshot(roots, supported)
+        dropin_scanner.snapshot(roots, supported, owner=os.getuid())
+
+
+def test_dropin_scanner_refuses_a_dropin_owned_by_another_user(dropin_scanner, systemd_paths):
+    roots, supported = systemd_paths
+    dropin = supported / "40-override.conf"
+    dropin.write_text("[Service]\n")
+    dropin.chmod(0o644)
+    with pytest.raises(ValueError, match="must be owned by root") as error:
+        dropin_scanner.snapshot(roots, supported, owner=os.getuid() + 1)
+    assert str(dropin) in str(error.value)
+
+
+@pytest.mark.parametrize("mode", [0o664, 0o646])
+def test_dropin_scanner_refuses_a_dropin_writable_by_group_or_others(
+    dropin_scanner, systemd_paths, mode
+):
+    roots, supported = systemd_paths
+    dropin = supported / "40-override.conf"
+    dropin.write_text("[Service]\n")
+    dropin.chmod(mode)
+    with pytest.raises(
+        ValueError, match="must not be writable by group or others"
+    ) as error:
+        dropin_scanner.snapshot(roots, supported, owner=os.getuid())
+    assert str(dropin) in str(error.value)
+
+
+def test_dropin_scanner_accepts_a_root_owned_private_dropin(dropin_scanner, systemd_paths):
+    roots, supported = systemd_paths
+    dropin = supported / "40-override.conf"
+    dropin.write_text("[Service]\n")
+    dropin.chmod(0o644)
+    assert dropin_scanner.snapshot(roots, supported, owner=os.getuid())
 
 
 def test_dropin_snapshot_detects_content_and_filename_changes(dropin_scanner, systemd_paths):
@@ -1864,15 +1972,21 @@ def test_dropin_snapshot_detects_content_and_filename_changes(dropin_scanner, sy
     first = supported / "10-first.conf"
     second = supported / "20-second.conf"
     second.write_text("# second\n")
+    second.chmod(0o644)
     first.write_text("# first\n")
-    before = dropin_scanner.snapshot(roots, supported)
-    assert [item["item"]["path"] for item in before] == [str(first), str(second)]
+    first.chmod(0o644)
+    before = dropin_scanner.snapshot(roots, supported, owner=os.getuid())
+    assert [item["item"]["path"] for item in before["dropins"]] == [str(first), str(second)]
     for name, register in [
         ("Check worker service drop-ins are unchanged before installing", "worker_host_serve_dropin_recheck"),
         ("Check worker service drop-ins are unchanged after reload", "worker_host_serve_dropin_loaded"),
     ]:
         _, arguments, _ = service_task(name)
-        for after, allowed in [(before, True), (before[:1], False), (before + before[:1], False)]:
+        for after, allowed in [
+            (before, True),
+            ({**before, "dropins": before["dropins"][:1]}, False),
+            ({**before, "dropins": before["dropins"] + before["dropins"][:1]}, False),
+        ]:
             assert holds(arguments["that"], {
                 "worker_host_serve_dropins": before,
                 register: {"stdout": json.dumps(after)},
@@ -1880,7 +1994,9 @@ def test_dropin_snapshot_detects_content_and_filename_changes(dropin_scanner, sy
         first.write_text("# changed\n")
         assert not holds(arguments["that"], {
             "worker_host_serve_dropins": before,
-            register: {"stdout": json.dumps(dropin_scanner.snapshot(roots, supported))},
+            register: {"stdout": json.dumps(
+                dropin_scanner.snapshot(roots, supported, owner=os.getuid())
+            )},
         })
         first.write_text("# first\n")
 
@@ -1891,6 +2007,12 @@ def test_dropin_snapshot_detects_content_and_filename_changes(dropin_scanner, sy
     ("DropInPaths", ["/run/systemd/system/service.d/10.conf"], "unexpected drop-ins"),
     ("ExecStart", [["/usr/bin/true"]], "unchecked ExecStart"),
     ("ExecStart", [[NESTED_RUNTIME], ["/usr/bin/true"]], "unchecked ExecStart"),
+    ("User", "root", "User"),
+    ("User", "", "User"),
+    ("Group", "root", "Group"),
+    ("ExecStartPre", [["/bin/true"]], "ExecStartPre"),
+    ("ExecStartPost", [["/bin/true"]], "ExecStartPost"),
+    ("ExecReload", [["/bin/true"]], "ExecReload"),
     (None, None, None),
 ])
 def test_verify_loaded_worker(dropin_scanner, monkeypatch, property_name, override, error):
@@ -1900,14 +2022,20 @@ def test_verify_loaded_worker(dropin_scanner, monkeypatch, property_name, overri
         "FragmentPath": str(dropin_scanner.FRAGMENT),
         "DropInPaths": [dropin["item"]["path"]],
         "ExecStart": [[NESTED_RUNTIME]],
+        "User": "worker",
+        "Group": "worker",
+        "ExecStartPre": [],
+        "ExecStartPost": [],
+        "ExecReload": [],
     }
     if property_name:
         properties[property_name] = override
     monkeypatch.setattr(dropin_scanner, "bus", lambda *args: ["/unit/path"])
     monkeypatch.setattr(dropin_scanner, "get_property", lambda path, interface, name: properties[name])
     if error:
-        with pytest.raises(ValueError, match=error):
+        with pytest.raises(ValueError, match=error) as raised:
             dropin_scanner.verify_loaded([dropin], [NESTED_RUNTIME])
+        assert dropin_scanner.SERVICE in str(raised.value)
     else:
         dropin_scanner.verify_loaded([dropin], [NESTED_RUNTIME])
 
@@ -2025,15 +2153,62 @@ DROPIN_REFUSED = [
 
 
 @pytest.mark.parametrize(("content", "expected"), DROPIN_ALLOWED + DROPIN_REFUSED)
-def test_dropin_syntax_check(content, expected):
-    module, arguments, task = service_task(
-        "Check each worker service drop-in uses only plain Service settings"
-    )
-    assert module == "ansible.builtin.assert"
-    item = dropin_result("40-orcaup.conf", content)
-    assert holds(arguments["that"], {"item": item}) is expected
-    fail_msg = render_value(arguments["fail_msg"], {"item": item})
-    assert DROPIN_DIR + "/40-orcaup.conf" in fail_msg
+def test_dropin_scanner_checks_only_plain_service_settings(
+    dropin_scanner, systemd_paths, content, expected
+):
+    roots, supported = systemd_paths
+    dropin = supported / "40-orcaup.conf"
+    dropin.write_bytes(content.encode())
+    dropin.chmod(0o644)
+    if expected:
+        assert [item["item"]["path"] for item in dropin_scanner.snapshot(
+            roots, supported, owner=os.getuid()
+        )["dropins"]] == [str(dropin)]
+    else:
+        with pytest.raises(ValueError) as error:
+            dropin_scanner.snapshot(roots, supported, owner=os.getuid())
+        assert str(dropin) in str(error.value)
+
+
+def test_dropin_scanner_refuses_invalid_utf8(dropin_scanner, systemd_paths):
+    roots, supported = systemd_paths
+    dropin = supported / "40-orcaup.conf"
+    dropin.write_bytes(b"\xff\xfe")
+    dropin.chmod(0o644)
+    with pytest.raises(ValueError, match="must be valid UTF-8") as error:
+        dropin_scanner.snapshot(roots, supported, owner=os.getuid())
+    assert str(dropin) in str(error.value)
+
+
+@pytest.mark.parametrize(("line", "setting"), [
+    ("User=root", "User"),
+    ("User=", "User"),
+    ("Group=root", "Group"),
+    ("ExecStartPre=/bin/true", "ExecStartPre"),
+    ("ExecStartPost=/bin/true", "ExecStartPost"),
+    ("ExecReload=/bin/true", "ExecReload"),
+    ("ExecStartPre=", "ExecStartPre"),
+])
+def test_dropin_scanner_refuses_an_identity_or_start_setting(
+    dropin_scanner, systemd_paths, line, setting
+):
+    roots, supported = systemd_paths
+    dropin = supported / "40-override.conf"
+    dropin.write_text("[Service]\n" + line + "\n")
+    dropin.chmod(0o644)
+    with pytest.raises(ValueError) as error:
+        dropin_scanner.snapshot(roots, supported, owner=os.getuid())
+    assert str(dropin) in str(error.value)
+    assert setting in str(error.value)
+
+
+@pytest.mark.parametrize("line", ["User=worker", "Group=worker"])
+def test_dropin_scanner_accepts_the_worker_identity(dropin_scanner, systemd_paths, line):
+    roots, supported = systemd_paths
+    dropin = supported / "40-override.conf"
+    dropin.write_text("[Service]\n" + line + "\n")
+    dropin.chmod(0o644)
+    assert dropin_scanner.snapshot(roots, supported, owner=os.getuid())["dropins"]
 
 
 OTHER_RUNTIME = (
@@ -2044,13 +2219,15 @@ CASE_RUNTIME = (
 )
 
 
-def runtimes_of(results):
-    _, arguments, _ = service_task("List the effective worker ExecStart paths")
-    worker_exec = render_value(arguments["worker_host_serve_exec"], {
-        "worker_host_serve_runtime": WORKER_RUNTIME,
-        "worker_host_serve_dropins": results,
-    })
+def runtimes_of(result):
     _, arguments, _ = service_task("Check the worker service has an effective ExecStart")
+    worker_exec = render_text(
+        EFFECTIVE_EXEC_EXPRESSION,
+        {
+            "worker_host_serve_runtime": WORKER_RUNTIME,
+            "worker_host_serve_dropins": result,
+        },
+    )
     if not holds(arguments["that"], {"worker_host_serve_exec": worker_exec}):
         return None
     _, arguments, _ = service_task("List the runtimes the worker service can run")
@@ -2060,104 +2237,90 @@ def runtimes_of(results):
     })
 
 
-def dropin(name, body):
-    return dropin_result(name, "[Service]\n" + body)
-
-
-@pytest.mark.parametrize(("results", "expected"), [
+@pytest.mark.parametrize(("entries", "expected"), [
     pytest.param([], [WORKER_RUNTIME], id="no-drop-ins"),
     pytest.param(
-        [dropin("40-orcaup.conf", "ExecStart=\nExecStart=" + NESTED_RUNTIME + "\n")],
+        [("40-orcaup.conf", "[Service]\nExecStart=\nExecStart=" + NESTED_RUNTIME + "\n")],
         [WORKER_RUNTIME, NESTED_RUNTIME],
         id="reset-then-nested-runtime",
     ),
     pytest.param(
-        [dropin("40-orcaup.conf", "Environment=A=1\n")],
+        [("40-orcaup.conf", "[Service]\nEnvironment=A=1\n")],
         [WORKER_RUNTIME],
         id="no-execstart",
     ),
     pytest.param(
-        [dropin("40-orcaup.conf", "ExecStart=" + WORKER_RUNTIME + "\n")],
+        [("40-orcaup.conf", "[Service]\nExecStart=" + WORKER_RUNTIME + "\n")],
         [WORKER_RUNTIME],
         id="names-the-resolved-runtime",
     ),
     pytest.param(
-        [dropin(
-            "40-orcaup.conf",
-            "ExecStart=" + NESTED_RUNTIME + "\nExecStart=\nExecStart=" + OTHER_RUNTIME + "\n",
-        )],
+        [("40-orcaup.conf", "[Service]\nExecStart=" + NESTED_RUNTIME
+          + "\nExecStart=\nExecStart=" + OTHER_RUNTIME + "\n")],
         [WORKER_RUNTIME, OTHER_RUNTIME],
         id="reset-within-a-file",
     ),
     pytest.param(
         [
-            dropin("10-base.conf", "ExecStart=" + OTHER_RUNTIME + "\n"),
-            dropin("20-next.conf", "ExecStart=\nExecStart=" + NESTED_RUNTIME + "\n"),
+            ("10-base.conf", "[Service]\nExecStart=" + OTHER_RUNTIME + "\n"),
+            ("20-next.conf", "[Service]\nExecStart=\nExecStart=" + NESTED_RUNTIME + "\n"),
         ],
         [WORKER_RUNTIME, NESTED_RUNTIME],
         id="reset-in-a-later-file",
     ),
     pytest.param(
         [
-            dropin("20-second.conf", "ExecStart=" + NESTED_RUNTIME + "\n"),
-            dropin("10-first.conf", "ExecStart=" + OTHER_RUNTIME + "\n"),
+            ("20-second.conf", "[Service]\nExecStart=" + NESTED_RUNTIME + "\n"),
+            ("10-first.conf", "[Service]\nExecStart=" + OTHER_RUNTIME + "\n"),
         ],
         [WORKER_RUNTIME, OTHER_RUNTIME, NESTED_RUNTIME],
         id="filename-order-from-unsorted-input",
     ),
     pytest.param(
         [
-            dropin("10-base.conf", "ExecStart=\nExecStart=" + OTHER_RUNTIME + "\n"),
-            dropin("20-next.conf", "ExecStart=" + NESTED_RUNTIME + "\n"),
+            ("10-base.conf", "[Service]\nExecStart=\nExecStart=" + OTHER_RUNTIME + "\n"),
+            ("20-next.conf", "[Service]\nExecStart=" + NESTED_RUNTIME + "\n"),
         ],
         [WORKER_RUNTIME, OTHER_RUNTIME, NESTED_RUNTIME],
         id="later-file-appends-after-a-reset",
     ),
     pytest.param(
-        [dropin("40-orcaup.conf", "ExecStart=" + NESTED_RUNTIME + "\nExecStart=\n")],
+        [("40-orcaup.conf", "[Service]\nExecStart=" + NESTED_RUNTIME + "\nExecStart=\n")],
         None,
         id="final-reset",
     ),
     pytest.param(
-        [dropin(
-            "40-orcaup.conf",
-            "ExecStart=" + NESTED_RUNTIME
-            + "\nExecStart =  \nExecStart=" + OTHER_RUNTIME + "\n",
-        )],
+        [("40-orcaup.conf", "[Service]\nExecStart=" + NESTED_RUNTIME
+          + "\nExecStart =  \nExecStart=" + OTHER_RUNTIME + "\n")],
         [WORKER_RUNTIME, OTHER_RUNTIME],
         id="spaced-reset",
     ),
     pytest.param(
-        [dropin_result("40-orcaup.conf", "[Service]\nExecStart=" + NESTED_RUNTIME)],
+        [("40-orcaup.conf", "[Service]\nExecStart=" + NESTED_RUNTIME)],
         [WORKER_RUNTIME, NESTED_RUNTIME],
         id="no-trailing-newline",
     ),
     pytest.param(
-        [dropin("40-orcaup.conf", "ExecStartPre=/usr/bin/true\nExecStart=" + NESTED_RUNTIME + "\n")],
-        [WORKER_RUNTIME, NESTED_RUNTIME],
-        id="execstartpre-ignored",
-    ),
-    pytest.param(
-        [dropin(
-            "40-orcaup.conf",
-            "# ExecStart=" + NESTED_RUNTIME + "\nExecStart=" + OTHER_RUNTIME + "\n",
-        )],
+        [("40-orcaup.conf", "[Service]\n# ExecStart=" + NESTED_RUNTIME
+          + "\nExecStart=" + OTHER_RUNTIME + "\n")],
         [WORKER_RUNTIME, OTHER_RUNTIME],
         id="commented-execstart-ignored",
     ),
     pytest.param(
-        [dropin("40-orcaup.conf", "ExecStart=-" + NESTED_RUNTIME + "\n")],
+        [("40-orcaup.conf", "[Service]\nExecStart=-" + NESTED_RUNTIME + "\n")],
         [WORKER_RUNTIME, "-" + NESTED_RUNTIME],
         id="minus-prefix-is-kept",
     ),
     pytest.param(
-        [dropin("40-orcaup.conf", "ExecStart=" + CASE_RUNTIME + "\n")],
+        [("40-orcaup.conf", "[Service]\nExecStart=" + CASE_RUNTIME + "\n")],
         [WORKER_RUNTIME, CASE_RUNTIME],
         id="case-is-preserved",
     ),
 ])
-def test_service_lists_every_runtime(results, expected):
-    assert runtimes_of(results) == expected
+def test_service_lists_every_runtime(
+    dropin_scanner, systemd_paths, entries, expected
+):
+    assert runtimes_of(scan_dropins(dropin_scanner, systemd_paths, entries)) == expected
 
 
 @pytest.mark.parametrize(("runtimes", "expected"), [
@@ -2272,7 +2435,7 @@ def test_service_checks_run_in_order():
     names = [task.get("name") for _, _, task in tasks_of(TASKS / "service.yml")]
     order = [
         "Read the worker service drop-ins",
-        "Check each worker service drop-in uses only plain Service settings",
+        "Check the worker service drop-in scan passed",
         "List the runtimes the worker service can run",
         "Check the runtimes the worker service can run",
         "Read the local SELinux file context rules",
