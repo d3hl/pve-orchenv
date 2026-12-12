@@ -441,14 +441,21 @@ all-files rule. It runs `restorecon -R` on the artifacts tree after every runtim
 selection so a new Orca version's runtime is labelled too. The rest of `/var/lib/orca-worker` stays `var_lib_t`.
 
 `configure` keeps Orca's upgrade drop-ins and reads each `*.conf` in
-`/etc/systemd/system/orca-worker.service.d` in filename order. Each entry must
-be a regular file. It refuses worker
+`/etc/systemd/system/orca-worker.service.d` in filename order. Each drop-in must be
+a root-owned regular file that group and others cannot write. It refuses worker
 drop-ins in other systemd locations, including `/run`, dash-prefix, alias and
 service-wide drop-in directories. It also refuses lines ending in a backslash,
 a carriage return or other unsupported control characters, sections other than
 `[Service]`, settings before the first `[Service]` line, and multiple commands on
 a single `ExecStart` line. A final `ExecStart=` reset with no replacement command
 is an error.
+
+A drop-in that sets `User=` or `Group=` to anything but `worker`, or that sets
+`ExecStartPre=`, `ExecStartPost=` or `ExecReload=`, is refused with a message
+naming the file and the setting. The refusal message shows the scanner's text
+whether it arrives on stdout or stderr, including over SSH where stderr also
+carries the connection-close notice. Configure does not start or restart the
+service when any of these checks fails.
 
 Configure checks the resolved runtime and each effective `ExecStart` runtime
 in this order. Each must be a plain absolute path under
@@ -460,10 +467,17 @@ each runtime prints a Node version in a transient `systemd-run` service as `work
 with `NoNewPrivileges=yes` and a 30-second runtime limit.
 
 Configure rechecks drop-in names and contents before installing the unit and
-again after reload. Before starting or restarting the worker, it verifies that
-systemd loaded the managed unit, the same drop-in paths and the checked
-`ExecStart` paths. If a drop-in changes, finish the upgrade or edit and rerun
-configure.
+again after reload. The scanner returns only each drop-in's path and SHA-256 plus
+the parsed `ExecStart` paths, and its tasks run with `no_log`, so drop-in contents
+are never written to the play output or logs. Before starting or restarting the
+worker, configure verifies that systemd loaded the managed unit, the same drop-in
+paths and the checked `ExecStart` paths, and checks the loaded unit's `User`,
+`Group`, `ExecStartPre`, `ExecStartPost` and `ExecReload` through `busctl`. If that
+loaded-unit check refuses, configure runs `systemctl disable`, `systemctl stop` and
+`systemctl daemon-reload` for `orca-worker.service` as separate steps that a unit
+load error cannot skip, then fails with a message that says whether all three worked
+or names each step that failed; fix the drop-in and rerun configure.
+If a drop-in changed instead, finish the upgrade or edit and rerun configure.
 
 ### Collecting results
 

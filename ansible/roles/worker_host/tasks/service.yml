@@ -61,36 +61,28 @@
     executable: /usr/bin/python3
   register: worker_host_serve_dropin_scan
   changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Check the worker service drop-in scan passed
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_dropin_scan.rc == 0
+    fail_msg: >-
+      {{ ([worker_host_serve_dropin_scan.stdout | default('') | trim,
+      worker_host_serve_dropin_scan.stderr | default('') | trim] | select | join('; '))
+      or 'the drop-in scanner printed nothing' }}; orca-worker.service was not installed
+    quiet: true
 
 - name: Record the worker service drop-in snapshot
   ansible.builtin.set_fact:
     worker_host_serve_dropins: "{{ worker_host_serve_dropin_scan.stdout | from_json }}"
 
-- name: Check each worker service drop-in uses only plain Service settings
-  ansible.builtin.assert:
-    that:
-      - item.content | b64decode is not search('[\x00-\x08\x0b-\x1f\x7f]')
-      - item.content | b64decode is not search('(?m)\\\\[ \t]*$')
-      - item.content | b64decode is not search('(?m)^[ \t]*\[(?!Service\][ \t]*$)')
-      - item.content | b64decode is match('(?:[ \t]*(?:[#;][^\n]*)?\n)*(?:[ \t]*\[Service\]|[ \t]*(?:[#;][^\n]*)?\Z)')
-      - item.content | b64decode is not search('(?m)^[ \t]*ExecStart[ \t]*=(?:[^\n]*[ \t])?;(?=[ \t]|$)')
-    fail_msg: >-
-      {{ item.item.path }} has a line ending in a backslash, an unsupported control character, a section
-      other than [Service], a setting before its first [Service] line or a multi-command
-      ExecStart line, which configure cannot read reliably; orca-worker.service was not installed
-    quiet: true
-  loop: "{{ worker_host_serve_dropins }}"
-  loop_control:
-    label: "{{ item.item.path }}"
-
 - name: List the effective worker ExecStart paths
   ansible.builtin.set_fact:
     worker_host_serve_exec: >-
-      {%- set lines = worker_host_serve_dropins | sort(attribute='item.path', case_sensitive=true)
-      | map(attribute='content') | map('b64decode') | join('\n') -%}
-      {%- set after_reset = lines | regex_replace('(?ms)\A.*^[ \t]*ExecStart[ \t]*=[ \t]*(?:\n|\Z)', '') -%}
-      {{ ([worker_host_serve_runtime] if lines == after_reset else [])
-      + (after_reset | regex_findall('(?m)^[ \t]*ExecStart[ \t]*=[ \t]*(\S+)')) }}
+      {{ ([] if worker_host_serve_dropins.exec_start_reset else [worker_host_serve_runtime])
+      + worker_host_serve_dropins.exec_start }}
 
 - name: Check the worker service has an effective ExecStart
   ansible.builtin.assert:
@@ -255,6 +247,18 @@
     executable: /usr/bin/python3
   register: worker_host_serve_dropin_recheck
   changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Check the worker service drop-in re-read passed
+  ansible.builtin.assert:
+    that:
+      - worker_host_serve_dropin_recheck.rc == 0
+    fail_msg: >-
+      {{ ([worker_host_serve_dropin_recheck.stdout | default('') | trim,
+      worker_host_serve_dropin_recheck.stderr | default('') | trim] | select | join('; '))
+      or 'the drop-in scanner printed nothing' }}; orca-worker.service was not installed
+    quiet: true
 
 - name: Check worker service drop-ins are unchanged before installing
   ansible.builtin.assert:
@@ -282,19 +286,104 @@
   ansible.builtin.systemd_service:
     daemon_reload: true
 
-- name: Read the worker drop-ins and verify the loaded service
-  ansible.builtin.script:
-    cmd: "worker_service_dropins.py {{ worker_host_serve_exec | to_json | quote }}"
-    executable: /usr/bin/python3
-  register: worker_host_serve_dropin_loaded
-  changed_when: false
+- name: Verify the loaded worker service
+  block:
+    - name: Read the worker drop-ins and verify the loaded service
+      ansible.builtin.script:
+        cmd: "worker_service_dropins.py {{ worker_host_serve_exec | to_json | quote }}"
+        executable: /usr/bin/python3
+      register: worker_host_serve_dropin_loaded
+      changed_when: false
+      failed_when: false
+      no_log: true
 
-- name: Check worker service drop-ins are unchanged after reload
-  ansible.builtin.assert:
-    that:
-      - worker_host_serve_dropin_loaded.stdout | from_json == worker_host_serve_dropins
-    fail_msg: "worker service drop-ins changed during reload; rerun configure before starting the service"
-    quiet: true
+    - name: Check the loaded worker service passed
+      ansible.builtin.assert:
+        that:
+          - worker_host_serve_dropin_loaded.rc == 0
+        fail_msg: >-
+          {{ ([worker_host_serve_dropin_loaded.stdout | default('') | trim,
+          worker_host_serve_dropin_loaded.stderr | default('') | trim] | select | join('; '))
+          or 'the drop-in scanner printed nothing' }}; orca-worker.service failed the loaded-unit check
+        quiet: true
+
+    - name: Check worker service drop-ins are unchanged after reload
+      ansible.builtin.assert:
+        that:
+          - worker_host_serve_dropin_loaded.stdout | from_json == worker_host_serve_dropins
+        fail_msg: "worker service drop-ins changed during reload; rerun configure before starting the service"
+        quiet: true
+  rescue:
+    # A unit with a load error still needs containment, so use systemctl commands
+    # that run independent of systemd_service's load-state precheck.
+    - name: Disable the refused worker service
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - --no-reload
+          - disable
+          - orca-worker.service
+      register: worker_host_serve_refused_disable
+      failed_when: false
+      changed_when: worker_host_serve_refused_disable.rc == 0
+
+    - name: Stop the refused worker service
+      ansible.builtin.command:
+        argv:
+          # Bound only the client wait; systemd may still be running the stop job.
+          - /usr/bin/timeout
+          - --foreground
+          - --kill-after=5s
+          - 30s
+          - /usr/bin/systemctl
+          - stop
+          - orca-worker.service
+      register: worker_host_serve_refused_stop
+      failed_when: false
+      changed_when: worker_host_serve_refused_stop.rc == 0
+
+    - name: Reload systemd after disabling the worker service
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - daemon-reload
+      register: worker_host_serve_refused_reload
+      failed_when: false
+      changed_when: worker_host_serve_refused_reload.rc == 0
+
+    - name: Report the refused worker service
+      ansible.builtin.fail:
+        msg: >-
+          {%- set steps = [
+            ('disable', worker_host_serve_refused_disable | default({})),
+            ('stop', worker_host_serve_refused_stop | default({})),
+            ('daemon-reload', worker_host_serve_refused_reload | default({}))
+          ] -%}
+          {%- set failed = namespace(entries=[], any=false) -%}
+          {%- for label, result in steps -%}
+          {%- set rc = result.rc | default(1) -%}
+          {%- if rc != 0 -%}
+          {%- set detail = [result.stderr | default('') | trim, result.stdout | default('') | trim]
+            | select | first | default('no output', true) -%}
+          {%- if label == 'stop' and rc in [124, 137] -%}
+          {%- set entry = 'systemctl stop wait timed out or was killed (rc ' ~ rc
+            ~ '); worker shutdown is unconfirmed: ' ~ detail -%}
+          {%- else -%}
+          {%- set entry = 'systemctl ' ~ label ~ ' failed (rc ' ~ rc ~ '): ' ~ detail -%}
+          {%- endif -%}
+          {%- set failed.entries = failed.entries + [entry] -%}
+          {%- set failed.any = true -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- set contained = 'orca-worker.service was disabled and stopped and systemd was reloaded' -%}
+          {%- set manual = 'check and stop orca-worker.service by hand, then fix the drop-in and rerun configure' -%}
+          {%- if failed.any -%}
+          {%- set outcome = 'containment of orca-worker.service is incomplete: '
+            ~ (failed.entries | join('; ')) ~ '; ' ~ manual -%}
+          {%- else -%}
+          {%- set outcome = contained ~ '; fix the drop-in and rerun configure' -%}
+          {%- endif -%}
+          {{ ansible_failed_result.msg | default('the loaded worker service check failed') }}; {{ outcome }}
 
 - name: Start or restart the worker service
   ansible.builtin.systemd_service:
