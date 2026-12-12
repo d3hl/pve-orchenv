@@ -17,11 +17,11 @@ and the task's read-only Contract Master context bundle (verify its recorded sou
 commit and digest) with the shared workflow, security and contract guidance inside it.
 Links alone do not load those files.
 
-Claude investigates and plans; DeepSeek implements and tests; Codex independently
-verifies, reviews and merges. Send results to the coordinator. Only the manager writes
-Linear. Humans handle escalations. Follow the task's allowed scope, acceptance criteria
-and required checks. Issues for this repository carry exactly one `repo:pve-orchenv`
-label.
+Claude investigates and plans; DeepSeek implements and tests; Antigravity independently
+verifies and reviews; the Codex GitHub App approves and merges. Send results to the
+coordinator. Only the manager writes Linear. Humans handle escalations. Follow the task's
+allowed scope, acceptance criteria and required checks. Issues for this repository carry
+exactly one `repo:pve-orchenv` label.
 
 Registered checks (offline apart from PyPI and Ansible Galaxy, no credentials; each
 builds a fresh Python 3.12 venv in a temporary directory outside the checkout):
