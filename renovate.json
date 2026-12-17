@@ -1,0 +1,36 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "timezone": "Asia/Singapore",
+  "enabledManagers": ["pip_requirements", "custom.regex"],
+  "includePaths": ["requirements-dev.txt", "versions.env"],
+  "dependencyDashboardApproval": true,
+  "automerge": false,
+  "minimumReleaseAge": "7 days",
+  "packageRules": [
+    {
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "weekly minor and patch updates"
+    },
+    {
+      "matchUpdateTypes": ["major"],
+      "minimumReleaseAge": "30 days"
+    }
+  ],
+  "vulnerabilityAlerts": {
+    "dependencyDashboardApproval": true
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "iPXE release tag and commit in versions.env",
+      "managerFilePatterns": ["/^versions\\.env$/"],
+      "matchStrings": [
+        "# iPXE release (?<currentValue>v\\S+) \\(commit\\)\\nIPXE_REF=(?<currentDigest>[a-f0-9]{40})"
+      ],
+      "depNameTemplate": "ipxe/ipxe",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "semver-coerced"
+    }
+  ]
+}
