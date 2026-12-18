@@ -86,7 +86,7 @@ FICTIONAL = {
     "worker_host_node_version": "24.1.0",
     "worker_host_node_url": "https://artifacts.example.test/node-v24.1.0-linux-x64.tar.xz",
     "worker_host_opencode_url": "https://artifacts.example.test/opencode-2.1.4-linux-x64.tar.gz",
-    "worker_host_orca_url": "https://artifacts.example.test/orca-1.4.281-linux-x64.tar.gz",
+    "worker_host_orca_url": "https://artifacts.example.test/orca-1.4.311-linux-x64.tar.gz",
     "worker_host_node_sha256": "1" * 64,
     "worker_host_opencode_sha256": "2" * 64,
     "worker_host_orca_sha256": "3" * 64,
@@ -1011,10 +1011,10 @@ EXPECTED_PATHS = {
     "/opt/orca-worker/downloads": ("root", "root", "0755"),
     "/opt/orca-worker/downloads/node-v24.1.0-linux-x64.tar.xz": ("root", "root", "0644"),
     "/opt/orca-worker/downloads/opencode-2.1.4-linux-x64.tar.gz": ("root", "root", "0644"),
-    "/opt/orca-worker/downloads/orca-1.4.281-linux-x64.tar.gz": ("root", "root", "0644"),
+    "/opt/orca-worker/downloads/orca-1.4.311-linux-x64.tar.gz": ("root", "root", "0644"),
     "/opt/orca-worker/node-v24.1.0": ("root", "root", "0755"),
     "/opt/orca-worker/opencode-2.1.4": ("root", "root", "0755"),
-    "/opt/orca-worker/orca-1.4.281": ("root", "root", "0755"),
+    "/opt/orca-worker/orca-1.4.311": ("root", "root", "0755"),
     "/opt/orca-worker/bin/node": ("root", "root", None),
     "/opt/orca-worker/bin/npm": ("root", "root", None),
     "/opt/orca-worker/bin/npx": ("root", "root", None),
@@ -3066,8 +3066,8 @@ def test_verify_checks_worker_can_read_orca_runtime():
         ["-x", "/opt/orca-worker/orca-{{ worker_host_orca_version }}/orca-ide"],
     ]
     assert render_value(task["loop"]) == [
-        ["-r", "/opt/orca-worker/orca-1.4.281/resources/app.asar"],
-        ["-x", "/opt/orca-worker/orca-1.4.281/orca-ide"],
+        ["-r", "/opt/orca-worker/orca-1.4.311/resources/app.asar"],
+        ["-x", "/opt/orca-worker/orca-1.4.311/orca-ide"],
     ]
     assert task["register"] == "verify_runtime_read"
     assert task["changed_when"] is False
@@ -3120,7 +3120,7 @@ def test_verify_runtimes_resolve_libraries():
         "/opt/orca-worker/bin/opencode",
     ]
     assert render_value(task["loop"]) == [
-        "/opt/orca-worker/orca-1.4.281/orca-ide",
+        "/opt/orca-worker/orca-1.4.311/orca-ide",
         "/opt/orca-worker/bin/node",
         "/opt/orca-worker/bin/opencode",
     ]
