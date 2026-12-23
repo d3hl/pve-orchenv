@@ -72,10 +72,19 @@ def module_of(task):
     return module, task[module]
 
 
-def guard_allows(worker_vmid, response=None):
+def guard_allows(worker_vmid, response=None, openbot_vmid="none"):
     """Walk the real worker_guard.yml in order and report whether it lets a start through."""
     outcome = Outcome(allowed=True)
-    _walk(load(GUARD), {"e2e_worker_vmid": worker_vmid, "e2e_node": "e2e.example"}, response, outcome)
+    _walk(
+        load(GUARD),
+        {
+            "e2e_worker_vmid": worker_vmid,
+            "e2e_openbot_vmid": openbot_vmid,
+            "e2e_node": "e2e.example",
+        },
+        response,
+        outcome,
+    )
     return outcome
 
 
@@ -147,6 +156,39 @@ def test_e2e_vars_setting_template(tmp_path, content, expected):
     definitions = load(E2E_VARS)
     templar = Templar(loader=DataLoader(), variables={"e2e_env_file": str(env_file)})
     assert templar.template(trust_as_template(definitions["e2e_worker_vmid"])) == expected
+
+
+# --- E2E_OPENBOT_VMID setting ------------------------------------------------
+
+@pytest.mark.parametrize("openbot_vmid", ["", "None", "NONE", "12a", "-5", "0", "0121", "1.5", "121 # openbot", None])
+@pytest.mark.parametrize("worker_vmid", ["none", "120"])
+def test_invalid_openbot_setting_is_refused(worker_vmid, openbot_vmid):
+    response = stopped([{"vmid": 120, "status": "stopped"}])
+    outcome = guard_allows(worker_vmid, response, openbot_vmid=openbot_vmid)
+    assert outcome.allowed is False
+    assert "E2E_OPENBOT_VMID" in outcome.fail_msg
+    assert outcome.includes == []
+
+
+def test_both_settings_none_skip_every_read():
+    outcome = guard_allows("none", openbot_vmid="none")
+    assert outcome.allowed is True
+    assert outcome.fail_msg is None
+    assert outcome.includes == []
+
+
+@pytest.mark.parametrize("content,expected", [
+    ("OTHER=1\n", ""),
+    ("E2E_OPENBOT_VMID=\n", ""),
+    ("E2E_OPENBOT_VMID=none\n", "none"),
+    ("E2E_OPENBOT_VMID=121\n", "121"),
+])
+def test_e2e_vars_openbot_setting_template(tmp_path, content, expected):
+    env_file = tmp_path / "e2e.env"
+    env_file.write_text(content)
+    definitions = load(E2E_VARS)
+    templar = Templar(loader=DataLoader(), variables={"e2e_env_file": str(env_file)})
+    assert templar.template(trust_as_template(definitions["e2e_openbot_vmid"])) == expected
 
 
 # --- VM list state -----------------------------------------------------------
@@ -229,6 +271,127 @@ def test_unreadable_vm_list_is_refused(worker_vmid, response):
     assert guard_allows(worker_vmid, response).allowed is False
 
 
+# --- OpenBot VM list state ---------------------------------------------------
+
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("row_vmid", [121, "121"])
+def test_stopped_openbot_is_allowed(openbot_vmid, row_vmid):
+    outcome = guard_allows("none", stopped([{"vmid": row_vmid, "status": "stopped"}]), openbot_vmid=openbot_vmid)
+    assert outcome.allowed is True
+    assert outcome.includes == [{"pve_method": "GET", "pve_path": "/nodes/{{ e2e_node }}/qemu"}]
+
+
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("row_vmid", [121, "121"])
+def test_both_stopped_beside_unrelated_rows_is_allowed(openbot_vmid, row_vmid):
+    response = stopped([
+        {"vmid": 9901, "status": "running"},
+        {"vmid": 120, "status": "stopped"},
+        {"vmid": row_vmid, "status": "stopped"},
+        {"vmid": 122, "status": "paused"},
+    ])
+    outcome = guard_allows("120", response, openbot_vmid=openbot_vmid)
+    assert outcome.allowed is True
+    expected = {"pve_method": "GET", "pve_path": "/nodes/{{ e2e_node }}/qemu"}
+    assert outcome.includes == [expected, expected]
+
+
+@pytest.mark.parametrize("worker_vmid", ["none", "120"])
+@pytest.mark.parametrize("status", ["running", "paused"])
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("row_vmid", [121, "121"])
+def test_openbot_not_stopped_is_refused(worker_vmid, status, openbot_vmid, row_vmid):
+    rows = [{"vmid": row_vmid, "status": status}]
+    if worker_vmid != "none":
+        rows.insert(0, {"vmid": 120, "status": "stopped"})
+    outcome = guard_allows(worker_vmid, stopped(rows), openbot_vmid=openbot_vmid)
+    assert outcome.allowed is False
+    assert "OpenBot VM" in outcome.fail_msg
+    assert "not stopped" in outcome.fail_msg.lower()
+
+
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("row_vmid", [121, "121"])
+def test_openbot_row_without_status_is_refused(openbot_vmid, row_vmid):
+    outcome = guard_allows("none", stopped([{"vmid": row_vmid}]), openbot_vmid=openbot_vmid)
+    assert outcome.allowed is False
+    assert "OpenBot VM" in outcome.fail_msg
+
+
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("rows", [
+    [{"vmid": 1210, "status": "stopped"}],
+    [],
+])
+def test_missing_openbot_vmid_is_refused(openbot_vmid, rows):
+    outcome = guard_allows("none", stopped(rows), openbot_vmid=openbot_vmid)
+    assert outcome.allowed is False
+    assert "E2E_OPENBOT_VMID" in outcome.fail_msg
+    assert "exactly once" in outcome.fail_msg
+
+
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("rows", [
+    [{"vmid": 121, "status": "stopped"}, {"vmid": 121, "status": "stopped"}],
+    [{"vmid": 121, "status": "stopped"}, {"vmid": "121", "status": "stopped"}],
+    [{"vmid": 121, "status": "stopped"}, {"vmid": 121, "status": "running"}],
+])
+def test_duplicate_openbot_vmid_is_refused(openbot_vmid, rows):
+    outcome = guard_allows("none", stopped(rows), openbot_vmid=openbot_vmid)
+    assert outcome.allowed is False
+    assert "exactly once" in outcome.fail_msg
+
+
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("response", [
+    {"status": 200},
+    {"status": 200, "json": {}},
+    {"status": 200, "json": {"data": None}},
+    {"status": 200, "json": {"data": "121"}},
+    {"status": 200, "json": {"data": {"vmid": 121, "status": "stopped"}}},
+])
+def test_unreadable_vm_list_refuses_the_openbot_check(openbot_vmid, response):
+    outcome = guard_allows("none", response, openbot_vmid=openbot_vmid)
+    assert outcome.allowed is False
+    assert "OpenBot VM check fails closed" in outcome.fail_msg
+
+
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("status", [403, 500, 595])
+def test_api_error_refuses_the_openbot_check(openbot_vmid, status):
+    response = stopped([{"vmid": openbot_vmid, "status": "stopped"}])
+    response["status"] = status
+    outcome = guard_allows("none", response, openbot_vmid=openbot_vmid)
+    assert outcome.allowed is False
+
+
+@pytest.mark.parametrize("worker_vmid", ["120", 120])
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("row_vmid", [121, "121"])
+def test_running_worker_is_refused_with_openbot_stopped(worker_vmid, openbot_vmid, row_vmid):
+    rows = [
+        {"vmid": 120, "status": "running"},
+        {"vmid": row_vmid, "status": "stopped"},
+    ]
+    outcome = guard_allows(worker_vmid, stopped(rows), openbot_vmid=openbot_vmid)
+    assert outcome.allowed is False
+    assert "worker VM" in outcome.fail_msg
+    assert "OpenBot" not in outcome.fail_msg
+
+
+@pytest.mark.parametrize("openbot_vmid", ["121", 121])
+@pytest.mark.parametrize("row_vmid", [121, "121"])
+def test_stopped_worker_with_running_openbot_is_refused(openbot_vmid, row_vmid):
+    rows = [
+        {"vmid": 120, "status": "stopped"},
+        {"vmid": row_vmid, "status": "running"},
+    ]
+    outcome = guard_allows("120", stopped(rows), openbot_vmid=openbot_vmid)
+    assert outcome.allowed is False
+    assert "OpenBot VM" in outcome.fail_msg
+    assert "not stopped" in outcome.fail_msg.lower()
+
+
 # --- Guard structure and read-only behaviour ---------------------------------
 
 def _all_tasks(tasks):
@@ -240,7 +403,7 @@ def _all_tasks(tasks):
 
 def test_guard_is_read_only_and_ordered():
     tasks = list(_all_tasks(load(GUARD)))
-    assert sum("block" in task for task in tasks) == 1
+    assert sum("block" in task for task in tasks) == 2
     modules = {module_of(task)[0] for task in tasks if module_of(task)[0] != "block"}
     assert modules == {"ansible.builtin.assert", "ansible.builtin.include_tasks"}
     for task in tasks:
@@ -248,16 +411,25 @@ def test_guard_is_read_only_and_ordered():
         assert "failed_when" not in task
         assert "rescue" not in task and "always" not in task
     includes = [task for task in tasks if "ansible.builtin.include_tasks" in task]
-    assert len(includes) == 1
-    assert includes[0]["ansible.builtin.include_tasks"] == "pve_api.yml"
-    assert includes[0]["vars"] == {"pve_method": "GET", "pve_path": "/nodes/{{ e2e_node }}/qemu"}
-    assert "POST" not in GUARD.read_text()
+    assert len(includes) == 2
+    for include in includes:
+        assert include["ansible.builtin.include_tasks"] == "pve_api.yml"
+        assert include["vars"] == {"pve_method": "GET", "pve_path": "/nodes/{{ e2e_node }}/qemu"}
+    text = GUARD.read_text()
+    for method in ("POST", "PUT", "DELETE"):
+        assert method not in text
 
 
 def test_guard_checks_the_setting_before_the_vm_list():
     tasks = load(GUARD)
     assert "ansible.builtin.assert" in tasks[0]
-    assert "block" in tasks[1]
+    assert "E2E_WORKER_VMID" in tasks[0]["ansible.builtin.assert"]["fail_msg"]
+    assert "ansible.builtin.assert" in tasks[1]
+    assert "E2E_OPENBOT_VMID" in tasks[1]["ansible.builtin.assert"]["fail_msg"]
+    assert "block" in tasks[2]
+    assert "e2e_worker_vmid" in tasks[2]["when"]
+    assert "block" in tasks[3]
+    assert "e2e_openbot_vmid" in tasks[3]["when"]
     without = guard_allows("none")
     assert without.includes == []
 
