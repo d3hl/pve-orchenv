@@ -3,7 +3,8 @@
 The e2e nodes run on the same hypervisor as the worker VM, but not at the same time. A host
 reboot can start the worker while an e2e run expects the nodes to have the hypervisor to
 themselves. `ansible/tasks/worker_guard.yml` therefore refuses every e2e VM start while the
-worker VM is running, or while that cannot be proven.
+worker VM is running, or while that cannot be proven. The guard also refuses every e2e VM
+start while the OpenBot VM runs, or while that cannot be proven.
 
 ## Setting
 
@@ -18,6 +19,24 @@ worker VM is running, or while that cannot be proven.
 The check reads the VM list from the e2e Proxmox API. It continues only when exactly one
 listed VM has that VMID with status `stopped`. It never changes the worker VM.
 
+## OpenBot VM setting
+
+`E2E_OPENBOT_VMID` in `config/e2e.env` holds the OpenBot VM's VMID (for example `121`).
+
+| Value | Meaning |
+|---|---|
+| a plain positive number | check that VMID before every e2e VM start |
+| `none` | skip the check: the operator states that no OpenBot VM exists |
+| empty, or anything else that is not a plain number | refuse every e2e VM start |
+
+The check reads the same VM list and continues only when exactly one listed VM has that
+VMID with status `stopped`. It never changes the OpenBot VM. Both the worker check and the
+OpenBot check must pass before a start.
+
+After this change e2e starts are refused until the operator adds `E2E_OPENBOT_VMID` to
+`config/e2e.env` (use `none` until the OpenBot VM exists). `config/e2e.env.example` does
+not list `E2E_OPENBOT_VMID` yet.
+
 ## Refusals
 
 | Case | What to do |
@@ -27,6 +46,11 @@ listed VM has that VMID with status `stopped`. It never changes the worker VM.
 | the VMID is listed more than once | fix the duplicate VM or use the correct VMID |
 | the VM has any status other than `stopped` | shut the worker VM down before starting e2e VMs |
 | the VM list or API response is unreadable | check the e2e API token, node and Proxmox API availability |
+| `E2E_OPENBOT_VMID` is empty or invalid | set it to the OpenBot VM's VMID, or `none` if no OpenBot VM exists |
+| the OpenBot VMID is not listed | check the VMID and that the e2e API token can see the OpenBot VM |
+| the OpenBot VMID is listed more than once | fix the duplicate VM or use the correct VMID |
+| the OpenBot VM has any status other than `stopped` | shut the OpenBot VM down before starting e2e VMs |
+| an unreadable VM list or API response refuses both checks | check the e2e API token, node and Proxmox API availability |
 
 A VM that the e2e API token cannot see is missing from the list, so the start is refused.
 

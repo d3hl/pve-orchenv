@@ -1,9 +1,10 @@
 ---
-# Inputs: e2e_worker_vmid (config/e2e.env E2E_WORKER_VMID), e2e_node.
-# Read-only: every call here is a GET, so the worker VM is never changed.
+# Inputs: e2e_worker_vmid (config/e2e.env E2E_WORKER_VMID), e2e_openbot_vmid (E2E_OPENBOT_VMID), e2e_node.
+# Read-only: every call here is a GET, so neither the worker VM nor the OpenBot VM is changed.
 # Included by vm_power.yml before every e2e VM start (never for shutdown).
-# The e2e nodes and the worker VM share the hypervisor; a host reboot can start the
-# worker while e2e nodes are expected to run alone, so refuse the start instead.
+# The e2e nodes and the worker and OpenBot VMs share the hypervisor; a host reboot can start
+# the worker or the OpenBot VM while e2e nodes are expected to run alone, so refuse the start
+# instead.
 - name: Require a valid worker VM setting
   ansible.builtin.assert:
     that:
@@ -11,6 +12,15 @@
     fail_msg: >-
       Set E2E_WORKER_VMID in config/e2e.env to the worker VM's VMID, or to none if no
       worker VM exists (got '{{ e2e_worker_vmid }}').
+    quiet: true
+
+- name: Require a valid OpenBot VM setting
+  ansible.builtin.assert:
+    that:
+      - (e2e_openbot_vmid | string) == 'none' or (e2e_openbot_vmid | string) is match('^[1-9][0-9]*$')
+    fail_msg: >-
+      Set E2E_OPENBOT_VMID in config/e2e.env to the OpenBot VM's VMID, or to none if no OpenBot VM exists
+      (got '{{ e2e_openbot_vmid }}').
     quiet: true
 
 - name: Check the worker VM is stopped
@@ -57,5 +67,52 @@
             | list | first).status | default('') == 'stopped'
         fail_msg: >-
           The worker VM {{ e2e_worker_vmid }} is not stopped. Shut it down before
+          starting e2e VMs.
+        quiet: true
+
+- name: Check the OpenBot VM is stopped
+  when: (e2e_openbot_vmid | string) != 'none'
+  block:
+    - name: List the VMs for the OpenBot check on {{ e2e_node }}
+      ansible.builtin.include_tasks: pve_api.yml
+      vars:
+        pve_method: GET
+        pve_path: "/nodes/{{ e2e_node }}/qemu"
+
+    - name: Require a readable VM list for the OpenBot check
+      ansible.builtin.assert:
+        that:
+          - pve_result.status == 200
+          - pve_result.json is defined
+          - pve_result.json.data is defined
+          - pve_result.json.data is sequence
+          - pve_result.json.data is not string
+          - pve_result.json.data is not mapping
+        fail_msg: >-
+          Cannot read the VM list from the e2e Proxmox API (HTTP
+          {{ pve_result.status | default('unreadable') }}), so the OpenBot VM check fails closed.
+        quiet: true
+
+    - name: Require the OpenBot VM to be listed exactly once
+      ansible.builtin.assert:
+        that:
+          - >-
+            pve_result.json.data
+            | selectattr('vmid', 'in', [e2e_openbot_vmid | int, e2e_openbot_vmid | string])
+            | list | length == 1
+        fail_msg: >-
+          The OpenBot VM {{ e2e_openbot_vmid }} is not listed exactly once. Check
+          E2E_OPENBOT_VMID in config/e2e.env and that the e2e API token can see the OpenBot VM.
+        quiet: true
+
+    - name: Require the OpenBot VM to be stopped
+      ansible.builtin.assert:
+        that:
+          - >-
+            (pve_result.json.data
+            | selectattr('vmid', 'in', [e2e_openbot_vmid | int, e2e_openbot_vmid | string])
+            | list | first).status | default('') == 'stopped'
+        fail_msg: >-
+          The OpenBot VM {{ e2e_openbot_vmid }} is not stopped. Shut it down before
           starting e2e VMs.
         quiet: true
