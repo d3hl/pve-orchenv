@@ -1,6 +1,6 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
-"""Provision, start or destroy the single operator worker VM on Proxmox VE.
+"""Provision, start or destroy the worker or OpenBot VM on Proxmox VE.
 
 The module talks to the Proxmox API with the standard library only. TLS is always
 verified against the CA file at ``ca_file``: the SSL context keeps hostname checking
@@ -8,11 +8,12 @@ and ``CERT_REQUIRED``, redirects are never followed and no proxy is consulted. T
 token secret comes from the play's environment lookup, is ``no_log`` and any response
 or result that contains it is withheld.
 
-Every action first proves from the token's own permission map and ACL list that it can
-see every guest, then finds the worker VM by VMID, name and the ``orca-worker`` tag. An
-existing VM is only changed when the identity matches; unsafe drift is an error. A
-create only uses an operator-staged image on import-capable storage and never
-downloads anything.
+Two fixed VM types exist: the worker (4 cores, 8192 MiB, 60 GiB, ``orca-worker`` tag)
+and OpenBot (4 cores, 4096 MiB, 60 GiB, ``openbot`` tag). Every action first proves
+from the token's own permission map and ACL list that it can see every guest, then
+finds the VM by VMID, name and its type's tag. An existing VM is only changed when the
+identity matches; unsafe drift is an error. A create only uses an operator-staged
+image on import-capable storage and never downloads anything.
 """
 
 from __future__ import annotations
@@ -31,11 +32,7 @@ from typing import Any
 
 from ansible.module_utils.basic import AnsibleModule
 
-CORES = 4
-MEMORY_MIB = 8192
-DISK_GIB = 60
 CEILING_MIB = 13312
-TAG = "orca-worker"
 E2E_VMIDS = frozenset({9901, 9902, 9903})
 
 MIB = 1024 * 1024
@@ -104,8 +101,34 @@ class WorkerError(Exception):
 
 
 @dataclass(frozen=True)
+class VmType:
+    """The fixed size and identity of one VM type."""
+
+    label: str
+    cores: int
+    memory_mib: int
+    disk_gib: int
+    tag: str
+
+
+VM_TYPES: dict[str, VmType] = {
+    "worker": VmType("worker", 4, 8192, 60, "orca-worker"),
+    "openbot": VmType("OpenBot", 4, 4096, 60, "openbot"),
+}
+
+
+@dataclass(frozen=True)
+class Peer:
+    """The optional identity of the other VM allowed to start on boot."""
+
+    vmid: int
+    name: str
+    tag: str
+
+
+@dataclass(frozen=True)
 class Settings:
-    """The operator-declared worker VM configuration."""
+    """The operator-declared VM configuration."""
 
     node: str
     vmid: int
@@ -119,6 +142,8 @@ class Settings:
     ipv4_cidr: str
     gateway: str
     nameserver: str
+    vm_type: VmType = VM_TYPES["worker"]
+    peer: Peer | None = None
 
 
 @dataclass(frozen=True)
@@ -298,7 +323,7 @@ def validate_settings(settings: Settings) -> None:
         ("ci_user", settings.ci_user, CIUSER_RE),
     ):
         if not isinstance(value, str) or not pattern.fullmatch(value):
-            raise WorkerError(f"{label} {value!r} is not a safe worker VM value")
+            raise WorkerError(f"{label} {value!r} is not a safe {settings.vm_type.label} VM value")
     if not VOLID_RE.fullmatch(settings.image_volid or ""):
         raise WorkerError(f"image_volid {settings.image_volid!r} is not an import volume name")
     if isinstance(settings.image_size, bool) or not isinstance(settings.image_size, int) or settings.image_size <= 0:
@@ -324,6 +349,47 @@ def validate_vmid(vmid: int) -> None:
         raise WorkerError(f"refusing to touch e2e VMID {vmid}")
     if vmid < 100:
         raise WorkerError(f"refusing to touch reserved VMID {vmid}")
+
+
+def parse_peer(
+    vm_type: str,
+    vmid: int,
+    name: str,
+    peer_vmid: str | None,
+    peer_name: str | None,
+) -> Peer | None:
+    """Validate the optional peer VM identity for this VM type."""
+    if vm_type not in VM_TYPES:
+        raise WorkerError(f"unknown vm_type {vm_type!r}")
+    raw_vmid = "" if peer_vmid is None else peer_vmid
+    raw_name = "" if peer_name is None else peer_name
+    if not isinstance(raw_vmid, str) or not isinstance(raw_name, str):
+        raise WorkerError("peer_vmid and peer_name must be strings")
+    raw_vmid = raw_vmid.strip()
+    raw_name = raw_name.strip()
+    if not raw_vmid and not raw_name:
+        return None
+    if not raw_vmid or not raw_name:
+        raise WorkerError("peer_vmid and peer_name must both be set, or both be empty")
+    if not re.fullmatch(r"[1-9][0-9]*", raw_vmid, flags=re.ASCII):
+        raise WorkerError(f"peer_vmid {raw_vmid!r} must be a positive integer")
+    try:
+        peer_vmid_int = int(raw_vmid)
+    except ValueError:
+        raise WorkerError(f"peer_vmid {raw_vmid!r} must be a positive integer") from None
+    validate_vmid(peer_vmid_int)
+    if not NAME_RE.fullmatch(raw_name):
+        raise WorkerError(f"peer_name {raw_name!r} is not a safe VM name")
+    if peer_vmid_int == vmid:
+        raise WorkerError(
+            f"peer_vmid {peer_vmid_int} must differ from this VM's vmid {vmid}"
+        )
+    if raw_name == name:
+        raise WorkerError(
+            f"peer_name {raw_name!r} must differ from this VM's name {name!r}"
+        )
+    peer_key = "openbot" if vm_type == "worker" else "worker"
+    return Peer(peer_vmid_int, raw_name, VM_TYPES[peer_key].tag)
 
 
 def _validate_permission_map(data: Any) -> dict[str, dict[str, int]]:
@@ -464,17 +530,19 @@ def list_guests(api: Api, node: str) -> list[Guest]:
 
 
 def find_worker(api: Api, settings: Settings, guests: list[Guest]) -> tuple[Guest, dict] | None:
-    """Return the matching worker guest and its config, or None if it is absent."""
+    """Return the matching guest and its config, or None if it is absent."""
     mine = [guest for guest in guests if guest.vmid == settings.vmid]
     for guest in guests:
         if guest.vmid == settings.vmid:
             continue
         if guest.name == settings.name:
             raise WorkerError(
-                f"VMID {guest.vmid} already uses the worker name {settings.name!r}"
+                f"VMID {guest.vmid} already uses the {settings.vm_type.label} name {settings.name!r}"
             )
-        if TAG in guest.tags:
-            raise WorkerError(f"VMID {guest.vmid} already carries the {TAG} tag")
+        if settings.vm_type.tag in guest.tags:
+            raise WorkerError(
+                f"VMID {guest.vmid} already carries the {settings.vm_type.tag} tag"
+            )
     if not mine:
         return None
     guest = mine[0]
@@ -493,8 +561,8 @@ def find_worker(api: Api, settings: Settings, guests: list[Guest]) -> tuple[Gues
         raise WorkerError(
             f"VM {settings.vmid} has name {config.get('name')!r}, not {settings.name!r}"
         )
-    if TAG not in split_tags(config.get("tags")):
-        raise WorkerError(f"VM {settings.vmid} does not carry the {TAG} tag")
+    if settings.vm_type.tag not in split_tags(config.get("tags")):
+        raise WorkerError(f"VM {settings.vmid} does not carry the {settings.vm_type.tag} tag")
     return guest, config
 
 
@@ -568,21 +636,22 @@ def cloudinit_volume_owned(settings: Settings, value: Any) -> bool:
 
 
 def drift(settings: Settings, config: dict, stopped: bool) -> tuple[dict[str, str], bool, list[str]]:
-    """Compare a VM config with the desired worker VM and classify the differences."""
+    """Compare a VM config with the desired VM type and classify the differences."""
     fixes: dict[str, str] = {}
     grow = False
     errors: list[str] = []
+    vm_type = settings.vm_type
 
     def fix(key: str, matches: bool, value: str) -> None:
         if not matches:
             fixes[key] = value
 
-    fix("cores", _text(config.get("cores")) == str(CORES), str(CORES))
+    fix("cores", _text(config.get("cores")) == str(vm_type.cores), str(vm_type.cores))
     fix("cpu", _text(config.get("cpu")) in ("host", "cputype=host"), "host")
     fix(
         "memory",
-        _text(config.get("memory")) in (str(MEMORY_MIB), f"current={MEMORY_MIB}"),
-        str(MEMORY_MIB),
+        _text(config.get("memory")) in (str(vm_type.memory_mib), f"current={vm_type.memory_mib}"),
+        str(vm_type.memory_mib),
     )
     fix("balloon", _text(config.get("balloon")) == "0", "0")
     fix("onboot", _text(config.get("onboot")) == "1", "1")
@@ -605,9 +674,9 @@ def drift(settings: Settings, config: dict, stopped: bool) -> tuple[dict[str, st
         errors.append("scsi0")
     else:
         size = _disk_size(scsi0)
-        if size is None or size > DISK_GIB * GIB:
+        if size is None or size > vm_type.disk_gib * GIB:
             errors.append("scsi0")
-        elif size < DISK_GIB * GIB:
+        elif size < vm_type.disk_gib * GIB:
             grow = True
 
     ide2 = config.get("ide2")
@@ -728,14 +797,15 @@ def _check_image(api: Api, settings: Settings) -> None:
 
 
 def _create_params(settings: Settings) -> dict[str, Any]:
+    vm_type = settings.vm_type
     return {
         "vmid": settings.vmid,
         "name": settings.name,
-        "tags": TAG,
+        "tags": vm_type.tag,
         "onboot": 1,
-        "cores": CORES,
+        "cores": vm_type.cores,
         "cpu": "host",
-        "memory": MEMORY_MIB,
+        "memory": vm_type.memory_mib,
         "balloon": 0,
         "scsihw": "virtio-scsi-single",
         "scsi0": f"{settings.storage}:0,import-from={settings.image_volid}",
@@ -767,7 +837,7 @@ def _update_existing(
     if errors:
         raise WorkerError(_drift_message(f"refusing to change existing VM {settings.vmid}", fixes, grow, errors))
     if not fixes and not grow:
-        return {"changed": False, "msg": f"worker VM {settings.vmid} is already as configured"}
+        return {"changed": False, "msg": f"{settings.vm_type.label} VM {settings.vmid} is already as configured"}
     if fixes:
         digest = config.get("digest")
         if not isinstance(digest, str) or not digest:
@@ -781,7 +851,7 @@ def _update_existing(
         data = api.request(
             "PUT",
             f"/nodes/{settings.node}/qemu/{settings.vmid}/resize",
-            {"disk": "scsi0", "size": f"{DISK_GIB}G"},
+            {"disk": "scsi0", "size": f"{settings.vm_type.disk_gib}G"},
         )
         if isinstance(data, str):
             wait_task(api, settings.node, data, poll, timeout)
@@ -789,13 +859,18 @@ def _update_existing(
     left_fixes, left_grow, left_errors = drift(settings, fresh, True)
     if left_errors or left_fixes or left_grow:
         raise WorkerError(
-            _drift_message(f"worker VM {settings.vmid} still differs after the update", left_fixes, left_grow, left_errors)
+            _drift_message(
+                f"{settings.vm_type.label} VM {settings.vmid} still differs after the update",
+                left_fixes,
+                left_grow,
+                left_errors,
+            )
         )
-    return {"changed": True, "msg": f"updated worker VM {settings.vmid} ({settings.name})"}
+    return {"changed": True, "msg": f"updated {settings.vm_type.label} VM {settings.vmid} ({settings.name})"}
 
 
 def provision(api: Api, settings: Settings, poll: float, timeout: float) -> dict[str, Any]:
-    """Create the worker VM or reconcile safely fixable drift on the existing one."""
+    """Create the VM or reconcile safely fixable drift on the existing one."""
     validate_settings(settings)
     validate_vmid(settings.vmid)
     require_full_visibility(api)
@@ -811,7 +886,7 @@ def provision(api: Api, settings: Settings, poll: float, timeout: float) -> dict
     data = api.request(
         "PUT",
         f"/nodes/{settings.node}/qemu/{settings.vmid}/resize",
-        {"disk": "scsi0", "size": f"{DISK_GIB}G"},
+        {"disk": "scsi0", "size": f"{settings.vm_type.disk_gib}G"},
     )
     if isinstance(data, str):
         wait_task(api, settings.node, data, poll, timeout)
@@ -821,16 +896,16 @@ def provision(api: Api, settings: Settings, poll: float, timeout: float) -> dict
         raise WorkerError(
             _drift_message(f"created VM {settings.vmid} differs from the configuration", fixes, grow, errors)
         )
-    return {"changed": True, "msg": f"created worker VM {settings.vmid} ({settings.name})"}
+    return {"changed": True, "msg": f"created {settings.vm_type.label} VM {settings.vmid} ({settings.name})"}
 
 
-def _check_e2e_guests(guests: list[Guest]) -> None:
+def _check_e2e_guests(guests: list[Guest], settings: Settings) -> None:
     offenders = sorted(
         guest.vmid for guest in guests if guest.vmid in E2E_VMIDS and guest.status != "stopped"
     )
     if offenders:
         raise WorkerError(
-            "refusing to start the worker VM: e2e guests are running: "
+            f"refusing to start the {settings.vm_type.label} VM: e2e guests are running: "
             + ", ".join(str(vmid) for vmid in offenders)
         )
 
@@ -846,10 +921,19 @@ def _check_onboot(api: Api, settings: Settings, guests: list[Guest]) -> None:
         if not isinstance(config, dict):
             raise WorkerError(f"guest {guest.vmid} configuration is not readable")
         if config.get("onboot") in (1, "1"):
+            peer = settings.peer
+            if (
+                peer is not None
+                and guest.kind == "qemu"
+                and guest.vmid == peer.vmid
+                and str(config.get("name", "")) == peer.name
+                and peer.tag in split_tags(config.get("tags"))
+            ):
+                continue
             offenders.append(guest.vmid)
     if offenders:
         raise WorkerError(
-            "refusing to start the worker VM: other guests start on boot: "
+            f"refusing to start the {settings.vm_type.label} VM: other guests start on boot: "
             + ", ".join(str(vmid) for vmid in sorted(offenders))
         )
 
@@ -861,31 +945,32 @@ def _check_memory(settings: Settings, guests: list[Guest]) -> None:
             continue
         if guest.maxmem is None:
             raise WorkerError(
-                f"guest {guest.vmid} has no readable maxmem; refusing to start the worker VM"
+                f"guest {guest.vmid} has no readable maxmem; refusing to start the {settings.vm_type.label} VM"
             )
         total += guest.maxmem
-    if total + MEMORY_MIB * MIB > CEILING_MIB * MIB:
+    memory_mib = settings.vm_type.memory_mib
+    if total + memory_mib * MIB > CEILING_MIB * MIB:
         raise WorkerError(
-            f"refusing to start the worker VM: running guests use {total // MIB} MiB and "
-            f"{MEMORY_MIB} MiB would exceed the {CEILING_MIB} MiB ceiling"
+            f"refusing to start the {settings.vm_type.label} VM: running guests use {total // MIB} MiB and "
+            f"{memory_mib} MiB would exceed the {CEILING_MIB} MiB ceiling"
         )
 
 
 def start(api: Api, settings: Settings, poll: float, timeout: float) -> dict[str, Any]:
-    """Start the worker VM after proving it is safe to do so."""
+    """Start the VM after proving it is safe to do so."""
     validate_settings(settings)
     validate_vmid(settings.vmid)
     require_full_visibility(api)
     guests = list_guests(api, settings.node)
     found = find_worker(api, settings, guests)
     if found is None:
-        raise WorkerError(f"worker VM {settings.vmid} does not exist; provision it first")
+        raise WorkerError(f"{settings.vm_type.label} VM {settings.vmid} does not exist; provision it first")
     guest, config = found
     if guest.status == "running":
-        return {"changed": False, "msg": f"worker VM {settings.vmid} is already running"}
+        return {"changed": False, "msg": f"{settings.vm_type.label} VM {settings.vmid} is already running"}
     if guest.status != "stopped":
         raise WorkerError(
-            f"worker VM {settings.vmid} is {guest.status}, not stopped; refusing to start it"
+            f"{settings.vm_type.label} VM {settings.vmid} is {guest.status}, not stopped; refusing to start it"
         )
     fixes, grow, errors = drift(settings, config, True)
     if errors or fixes or grow:
@@ -893,18 +978,18 @@ def start(api: Api, settings: Settings, poll: float, timeout: float) -> dict[str
             _drift_message(f"refusing to start VM {settings.vmid}", fixes, grow, errors)
             + "; run provision first"
         )
-    _check_e2e_guests(guests)
+    _check_e2e_guests(guests, settings)
     _check_onboot(api, settings, guests)
     _check_memory(settings, guests)
     data = api.request("POST", f"/nodes/{settings.node}/qemu/{settings.vmid}/status/start")
     wait_task(api, settings.node, data, poll, timeout)
-    return {"changed": True, "msg": f"started worker VM {settings.vmid} ({settings.name})"}
+    return {"changed": True, "msg": f"started {settings.vm_type.label} VM {settings.vmid} ({settings.name})"}
 
 
 def destroy(
     api: Api, settings: Settings, confirm: str, poll: float, timeout: float
 ) -> dict[str, Any]:
-    """Destroy only the worker VM, after an explicit name confirmation."""
+    """Destroy only the VM, after an explicit name confirmation."""
     if confirm != settings.name:
         raise WorkerError(
             f"refusing to destroy VM {settings.vmid}: confirm must equal the VM name {settings.name!r}"
@@ -915,11 +1000,11 @@ def destroy(
     guests = list_guests(api, settings.node)
     found = find_worker(api, settings, guests)
     if found is None:
-        return {"changed": False, "msg": f"worker VM {settings.vmid} does not exist"}
+        return {"changed": False, "msg": f"{settings.vm_type.label} VM {settings.vmid} does not exist"}
     guest, _config = found
     if guest.status != "stopped":
         raise WorkerError(
-            f"worker VM {settings.vmid} is {guest.status}; shut it down before destroying it"
+            f"{settings.vm_type.label} VM {settings.vmid} is {guest.status}; shut it down before destroying it"
         )
     data = api.request(
         "DELETE",
@@ -927,7 +1012,7 @@ def destroy(
         {"purge": 1, "destroy-unreferenced-disks": 0},
     )
     wait_task(api, settings.node, data, poll, timeout)
-    return {"changed": True, "msg": f"destroyed worker VM {settings.vmid} ({settings.name})"}
+    return {"changed": True, "msg": f"destroyed {settings.vm_type.label} VM {settings.vmid} ({settings.name})"}
 
 
 def main() -> None:
@@ -951,6 +1036,9 @@ def main() -> None:
             "ipv4_cidr": {"type": "str", "required": True},
             "gateway": {"type": "str", "required": True},
             "nameserver": {"type": "str", "required": True},
+            "vm_type": {"type": "str", "default": "worker", "choices": ["worker", "openbot"]},
+            "peer_vmid": {"type": "str", "default": ""},
+            "peer_name": {"type": "str", "default": ""},
             "confirm": {"type": "str", "default": ""},
             "poll_interval": {"type": "float", "default": 2},
             "task_timeout": {"type": "int", "default": 900},
@@ -959,6 +1047,13 @@ def main() -> None:
     )
     params = module.params
     try:
+        peer = parse_peer(
+            params["vm_type"],
+            params["vmid"],
+            params["name"],
+            params["peer_vmid"],
+            params["peer_name"],
+        )
         settings = Settings(
             node=params["node"],
             vmid=params["vmid"],
@@ -972,6 +1067,8 @@ def main() -> None:
             ipv4_cidr=params["ipv4_cidr"],
             gateway=params["gateway"],
             nameserver=params["nameserver"],
+            vm_type=VM_TYPES[params["vm_type"]],
+            peer=peer,
         )
         api = Api(params["api_url"], params["ca_file"], params["token_id"], params["token_secret"])
         action = params["action"]

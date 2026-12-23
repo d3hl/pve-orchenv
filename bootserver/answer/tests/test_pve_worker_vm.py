@@ -29,6 +29,12 @@ import jinja2
 import pytest
 import yaml
 from ansible.module_utils.testing import patch_module_args
+from ansible.parsing.dataloader import DataLoader
+from ansible.plugins.loader import init_plugin_loader
+from ansible.template import Templar, trust_as_template
+
+# ansible-core only registers lookups after plugin loading; the ini lookup needs it.
+init_plugin_loader([])
 
 REPO = Path(__file__).resolve().parents[3]
 MODULE_PATH = REPO / "ansible" / "roles" / "worker_vm" / "library" / "pve_worker_vm.py"
@@ -46,6 +52,8 @@ MIXED_SECRET = "3F2b8C1e-0D4a-4C5b-9E8f-1A2b3C4d5E6f"
 
 NAME = "orca-worker-vm"
 VMID = 120
+OPENBOT_NAME = "openbot-vm"
+OPENBOT_VMID = 121
 STORAGE = "local-lvm"
 BRIDGE = "vmbr0"
 IMAGE_STORAGE = "local"
@@ -908,6 +916,113 @@ def make_settings(fake, **overrides):
     }
     values.update(overrides)
     return mod.Settings(**values)
+
+
+def openbot_settings(fake, **overrides):
+    values = {
+        "vmid": OPENBOT_VMID,
+        "name": OPENBOT_NAME,
+        "vm_type": mod.VM_TYPES["openbot"],
+    }
+    values.update(overrides)
+    return make_settings(fake, **values)
+
+
+def grant_openbot(fake):
+    fake.acl = with_role(fake.acl, f"/vms/{OPENBOT_VMID}", ROLE_VM)
+
+
+def add_openbot(fake, **overrides):
+    values = {
+        "vmid": OPENBOT_VMID,
+        "name": OPENBOT_NAME,
+        "tags": "openbot",
+        "maxmem": 4096 * MIB,
+        "memory": 4096,
+        "scsi0": f"{STORAGE}:vm-{OPENBOT_VMID}-disk-0,size=60G",
+        "ide2": f"{STORAGE}:vm-{OPENBOT_VMID}-cloudinit,media=cdrom",
+    }
+    values.update(overrides)
+    fake.add_guest(**values)
+
+
+def own_vmid(direction):
+    return VMID if direction == "worker" else OPENBOT_VMID
+
+
+def peer_vmid(direction):
+    return OPENBOT_VMID if direction == "worker" else VMID
+
+
+def add_own_guest(fake, direction, status="stopped"):
+    if direction == "worker":
+        fake.add_guest(status=status)
+    else:
+        add_openbot(fake, status=status)
+
+
+def own_settings_with_peer(fake, direction):
+    if direction == "worker":
+        return make_settings(
+            fake, peer=mod.Peer(OPENBOT_VMID, OPENBOT_NAME, "openbot")
+        )
+    return openbot_settings(fake, peer=mod.Peer(VMID, NAME, "orca-worker"))
+
+
+def own_settings_without_peer(fake, direction):
+    if direction == "worker":
+        return make_settings(fake)
+    return openbot_settings(fake)
+
+
+def add_peer_guest(
+    fake,
+    direction,
+    *,
+    vmid=None,
+    name=None,
+    tags=None,
+    kind="qemu",
+    onboot=1,
+    status="running",
+):
+    if direction == "worker":
+        expected_vmid, expected_name, expected_tag, memory = (
+            OPENBOT_VMID,
+            OPENBOT_NAME,
+            "openbot",
+            4096,
+        )
+    else:
+        expected_vmid, expected_name, expected_tag, memory = (
+            VMID,
+            NAME,
+            "orca-worker",
+            8192,
+        )
+    vmid = expected_vmid if vmid is None else vmid
+    name = expected_name if name is None else name
+    tags = expected_tag if tags is None else tags
+    if kind == "lxc":
+        config = {"name": name, "tags": tags, "onboot": onboot}
+    else:
+        config = good_config(
+            name=name,
+            tags=tags,
+            memory=memory,
+            onboot=onboot,
+            scsi0=f"{STORAGE}:vm-{vmid}-disk-0,size=60G",
+            ide2=f"{STORAGE}:vm-{vmid}-cloudinit,media=cdrom",
+        )
+    fake.add_guest(
+        vmid,
+        kind=kind,
+        name=name,
+        tags=tags,
+        status=status,
+        maxmem=memory * MIB,
+        config=config,
+    )
 
 
 def make_api(fake, certs, **overrides):
@@ -2622,6 +2737,384 @@ def test_main_bad_argument_hides_the_secret(fake, certs, capsys):
     assert TOKEN_SECRET not in out and TOKEN_SECRET not in err
 
 
+# --- Peer identity ----------------------------------------------------------
+
+
+def test_parse_peer_accepts_none_or_a_full_identity():
+    assert mod.parse_peer("worker", VMID, NAME, "", "") is None
+    assert mod.parse_peer("worker", VMID, NAME, None, None) is None
+    assert mod.parse_peer("worker", VMID, NAME, "121", "openbot-vm") == mod.Peer(
+        121, "openbot-vm", "openbot"
+    )
+    assert mod.parse_peer("openbot", OPENBOT_VMID, OPENBOT_NAME, "120", NAME) == mod.Peer(
+        120, NAME, "orca-worker"
+    )
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+@pytest.mark.parametrize(
+    "peer_vmid,peer_name",
+    [
+        ("121", ""),
+        ("", "openbot-vm"),
+        ("0121", "openbot-vm"),
+        ("12a", "openbot-vm"),
+        ("-5", "openbot-vm"),
+        ("99", "openbot-vm"),
+        ("9901", "openbot-vm"),
+        (str(VMID), "openbot-vm"),
+        ("121", NAME),
+        ("121", "bad,name"),
+    ],
+)
+def test_main_refuses_a_bad_peer_before_any_request(
+    fake, certs, capsys, action, peer_vmid, peer_name
+):
+    overrides = {
+        "action": action,
+        "peer_vmid": peer_vmid,
+        "peer_name": peer_name,
+    }
+    if action == "destroy":
+        overrides["confirm"] = NAME
+    code = run_main(module_args(fake, certs, **overrides))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert fake.log == []
+
+
+# --- OpenBot lifecycle ------------------------------------------------------
+
+
+def test_openbot_create_sends_its_fixed_size(fake, certs):
+    grant_openbot(fake)
+    result = mod.provision(make_api(fake, certs), openbot_settings(fake), 0, 0)
+    assert result["changed"] is True
+    creates = [
+        entry
+        for entry in writes(fake)
+        if entry.method == "POST"
+        and entry.path == f"/api2/json/nodes/{fake.node}/qemu"
+    ]
+    assert len(creates) == 1
+    form = creates[0].form
+    assert form["cores"] == "4"
+    assert form["memory"] == "4096"
+    assert form["onboot"] == "1"
+    assert form["tags"] == "openbot"
+    assert form["name"] == OPENBOT_NAME
+    assert form["vmid"] == str(OPENBOT_VMID)
+    resizes = [entry for entry in writes(fake) if entry.path.endswith("/resize")]
+    assert len(resizes) == 1
+    assert resizes[0].form["size"] == "60G"
+    assert (
+        mod.provision(make_api(fake, certs), openbot_settings(fake), 0, 0)["changed"]
+        is False
+    )
+
+
+def test_openbot_start_and_destroy(fake, certs):
+    grant_openbot(fake)
+    add_openbot(fake)
+    result = mod.start(make_api(fake, certs), openbot_settings(fake), 0, 0)
+    assert result["changed"] is True
+    starts = [
+        entry
+        for entry in writes(fake)
+        if entry.method == "POST"
+        and entry.path == f"/api2/json/nodes/{fake.node}/qemu/{OPENBOT_VMID}/status/start"
+    ]
+    assert len(starts) == 1
+    assert fake.guests["qemu"][OPENBOT_VMID]["status"] == "stopped"
+    result = mod.destroy(
+        make_api(fake, certs), openbot_settings(fake), OPENBOT_NAME, 0, 0
+    )
+    assert result["changed"] is True
+    deletes = [entry for entry in writes(fake) if entry.method == "DELETE"]
+    assert len(deletes) == 1
+    assert deletes[0].path == f"/api2/json/nodes/{fake.node}/qemu/{OPENBOT_VMID}"
+
+
+@pytest.mark.parametrize("action", ACTION_NAMES)
+def test_openbot_refuses_a_vm_with_the_worker_tag(fake, certs, action):
+    grant_openbot(fake)
+    add_openbot(fake, tags="orca-worker")
+    with pytest.raises(mod.WorkerError):
+        call_action(
+            action, make_api(fake, certs), openbot_settings(fake), confirm=OPENBOT_NAME
+        )
+    assert writes(fake) == []
+
+
+def test_openbot_memory_drift_is_fixed_to_4096(fake, certs):
+    grant_openbot(fake)
+    add_openbot(fake, memory=8192, maxmem=8192 * MIB)
+    result = mod.provision(make_api(fake, certs), openbot_settings(fake), 0, 0)
+    assert result["changed"] is True
+    puts = [
+        entry
+        for entry in writes(fake)
+        if entry.method == "PUT"
+        and entry.path == f"/api2/json/nodes/{fake.node}/qemu/{OPENBOT_VMID}/config"
+    ]
+    assert len(puts) == 1
+    assert puts[0].form["memory"] == "4096"
+
+
+def test_openbot_messages_name_the_openbot_vm(fake, certs):
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(make_api(fake, certs), openbot_settings(fake), 0, 0)
+    assert "OpenBot VM 121 does not exist" in str(info.value)
+
+
+# --- Start beside the peer --------------------------------------------------
+
+
+DIRECTIONS = ["worker", "openbot"]
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_start_beside_the_running_peer(fake, certs, direction):
+    grant_openbot(fake)
+    add_own_guest(fake, direction)
+    add_peer_guest(fake, direction, onboot=1, status="running")
+    result = mod.start(
+        make_api(fake, certs), own_settings_with_peer(fake, direction), 0, 0
+    )
+    assert result["changed"] is True
+    starts = [
+        entry
+        for entry in writes(fake)
+        if entry.method == "POST"
+        and entry.path
+        == f"/api2/json/nodes/{fake.node}/qemu/{own_vmid(direction)}/status/start"
+    ]
+    assert len(starts) == 1
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_start_beside_the_stopped_peer(fake, certs, direction):
+    grant_openbot(fake)
+    add_own_guest(fake, direction)
+    add_peer_guest(fake, direction, onboot=1, status="stopped")
+    result = mod.start(
+        make_api(fake, certs), own_settings_with_peer(fake, direction), 0, 0
+    )
+    assert result["changed"] is True
+    starts = [
+        entry
+        for entry in writes(fake)
+        if entry.method == "POST"
+        and entry.path
+        == f"/api2/json/nodes/{fake.node}/qemu/{own_vmid(direction)}/status/start"
+    ]
+    assert len(starts) == 1
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_peer_without_a_configured_identity_blocks_the_start(fake, certs, direction):
+    grant_openbot(fake)
+    add_own_guest(fake, direction)
+    add_peer_guest(fake, direction, onboot=1, status="running")
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(
+            make_api(fake, certs), own_settings_without_peer(fake, direction), 0, 0
+        )
+    assert str(peer_vmid(direction)) in str(info.value)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+@pytest.mark.parametrize(
+    "case,overrides",
+    [
+        ("wrong-vmid", {"vmid": 122}),
+        ("wrong-name", {"name": "another-vm"}),
+        ("missing-tag", {"tags": ""}),
+        ("wrong-tag", {"tags": "other"}),
+        ("lxc-kind", {"kind": "lxc", "onboot": 1}),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_partial_peer_match_blocks_the_start(fake, certs, direction, case, overrides):
+    grant_openbot(fake)
+    add_own_guest(fake, direction)
+    add_peer_guest(fake, direction, **overrides)
+    with pytest.raises(mod.WorkerError):
+        mod.start(
+            make_api(fake, certs), own_settings_with_peer(fake, direction), 0, 0
+        )
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_other_onboot_guest_beside_the_peer_blocks_the_start(fake, certs, direction):
+    grant_openbot(fake)
+    add_own_guest(fake, direction)
+    add_peer_guest(fake, direction, onboot=1, status="running")
+    fake.add_guest(
+        130,
+        name="third-vm",
+        tags="",
+        status="stopped",
+        maxmem=512 * MIB,
+        config={"name": "third-vm", "tags": "", "onboot": 1},
+    )
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(
+            make_api(fake, certs), own_settings_with_peer(fake, direction), 0, 0
+        )
+    message = str(info.value)
+    assert "130" in message
+    assert str(peer_vmid(direction)) not in message
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_one_more_guest_reaches_the_ceiling(fake, certs, direction):
+    grant_openbot(fake)
+    add_own_guest(fake, direction)
+    add_peer_guest(fake, direction, onboot=1, status="running")
+    fake.add_guest(
+        130,
+        name="third-vm",
+        tags="",
+        status="running",
+        maxmem=1024 * MIB,
+        config={"name": "third-vm", "tags": "", "onboot": 0},
+    )
+    result = mod.start(
+        make_api(fake, certs), own_settings_with_peer(fake, direction), 0, 0
+    )
+    assert result["changed"] is True
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_one_more_guest_above_the_ceiling_is_refused(fake, certs, direction):
+    grant_openbot(fake)
+    add_own_guest(fake, direction)
+    add_peer_guest(fake, direction, onboot=1, status="running")
+    fake.add_guest(
+        130,
+        name="third-vm",
+        tags="",
+        status="running",
+        maxmem=1024 * MIB + 1,
+        config={"name": "third-vm", "tags": "", "onboot": 0},
+    )
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(
+            make_api(fake, certs), own_settings_with_peer(fake, direction), 0, 0
+        )
+    assert "13312" in str(info.value)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_running_e2e_guest_blocks_the_start_beside_the_peer(fake, certs, direction):
+    grant_openbot(fake)
+    add_own_guest(fake, direction)
+    add_peer_guest(fake, direction, onboot=1, status="running")
+    fake.add_guest(
+        9901,
+        name="e2e-node",
+        tags="",
+        status="running",
+        maxmem=512 * MIB,
+        config={"name": "e2e-node", "tags": "", "onboot": 0},
+    )
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(
+            make_api(fake, certs), own_settings_with_peer(fake, direction), 0, 0
+        )
+    assert "9901" in str(info.value)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+@pytest.mark.parametrize("target", ["peer", "other"])
+def test_hidden_guest_blocks_the_start_beside_the_peer(fake, certs, direction, target):
+    grant_openbot(fake)
+    add_own_guest(fake, direction)
+    add_peer_guest(fake, direction, onboot=1, status="running")
+    if target == "other":
+        fake.add_guest(
+            130,
+            name="third-vm",
+            tags="",
+            status="running",
+            maxmem=512 * MIB,
+            config={"name": "third-vm", "tags": "", "onboot": 0},
+        )
+        hide_guest(fake, 130, "guest_noaccess")
+    else:
+        hide_guest(fake, peer_vmid(direction), "guest_noaccess")
+    with pytest.raises(mod.WorkerError) as info:
+        mod.start(
+            make_api(fake, certs), own_settings_with_peer(fake, direction), 0, 0
+        )
+    assert_visibility_refusal(info)
+    assert writes(fake) == []
+
+
+# --- VM types ---------------------------------------------------------------
+
+
+def test_vm_types_are_exactly_worker_and_openbot():
+    assert set(mod.VM_TYPES) == {"worker", "openbot"}
+    worker = mod.VM_TYPES["worker"]
+    openbot = mod.VM_TYPES["openbot"]
+    assert (worker.label, worker.cores, worker.memory_mib, worker.disk_gib, worker.tag) == (
+        "worker",
+        4,
+        8192,
+        60,
+        "orca-worker",
+    )
+    assert (openbot.label, openbot.cores, openbot.memory_mib, openbot.disk_gib, openbot.tag) == (
+        "OpenBot",
+        4,
+        4096,
+        60,
+        "openbot",
+    )
+
+
+def test_settings_default_to_the_worker_type(fake):
+    assert make_settings(fake).vm_type is mod.VM_TYPES["worker"]
+
+
+def test_main_refuses_an_unknown_vm_type(fake, certs, capsys):
+    code = run_main(module_args(fake, certs, vm_type="other"))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert fake.log == []
+
+
+@pytest.mark.parametrize(
+    "argument,value",
+    [
+        ("cores", 4),
+        ("memory", 4096),
+        ("memory_mib", 4096),
+        ("disk", 60),
+        ("disk_gib", 60),
+        ("tag", "openbot"),
+    ],
+)
+def test_main_has_no_size_argument(fake, certs, capsys, argument, value):
+    code = run_main(module_args(fake, certs, **{argument: value}))
+    out, err = main_output(capsys)
+    payload = json.loads(out)
+    assert code != 0
+    assert payload["failed"] is True
+    assert fake.log == []
+
+
 # --- Ansible files ----------------------------------------------------------
 
 
@@ -2710,6 +3203,8 @@ def test_role_task_passes_every_required_module_argument():
         "ipv4_cidr",
         "gateway",
         "nameserver",
+        "peer_vmid",
+        "peer_name",
         "confirm",
     }
     assert set(arguments) == expected
@@ -2722,6 +3217,38 @@ def test_role_task_passes_every_required_module_argument():
 def test_no_ansible_file_weakens_tls():
     for path in (WORKER_PLAYBOOK, ROLE_DEFAULTS, ROLE_TASKS):
         assert "validate_certs" not in Path(path).read_text()
+
+
+@pytest.mark.parametrize(
+    "content,expected_vmid,expected_name",
+    [
+        ("OTHER=1\n", "", ""),
+        ("WORKER_OPENBOT_VMID=\nWORKER_OPENBOT_NAME=\n", "", ""),
+        (
+            "WORKER_OPENBOT_VMID=121\nWORKER_OPENBOT_NAME=openbot-vm\n",
+            "121",
+            "openbot-vm",
+        ),
+    ],
+    ids=["absent", "empty", "set"],
+)
+def test_worker_role_reads_the_openbot_identity(
+    tmp_path, content, expected_vmid, expected_name
+):
+    env_file = tmp_path / "worker.env"
+    env_file.write_text(content)
+    defaults = load_yaml(ROLE_DEFAULTS)
+    templar = Templar(
+        loader=DataLoader(), variables={"worker_vm_env_file": str(env_file)}
+    )
+    assert (
+        templar.template(trust_as_template(defaults["worker_vm_openbot_vmid"]))
+        == expected_vmid
+    )
+    assert (
+        templar.template(trust_as_template(defaults["worker_vm_openbot_name"]))
+        == expected_name
+    )
 
 
 def test_role_asserts_the_ca_file_setting_before_the_module():

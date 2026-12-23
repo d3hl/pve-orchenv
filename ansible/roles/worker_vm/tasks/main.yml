@@ -26,4 +26,6 @@
     ipv4_cidr: "{{ worker_vm_ipv4_cidr }}"
     gateway: "{{ worker_vm_gateway }}"
     nameserver: "{{ worker_vm_nameserver }}"
+    peer_vmid: "{{ worker_vm_openbot_vmid }}"
+    peer_name: "{{ worker_vm_openbot_name }}"
     confirm: "{{ worker_vm_confirm }}"
