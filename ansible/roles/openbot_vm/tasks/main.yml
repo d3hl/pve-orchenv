@@ -1,0 +1,32 @@
+---
+# One lifecycle action for the OpenBot VM.
+- name: Require the Proxmox CA file setting
+  ansible.builtin.assert:
+    that:
+      - openbot_vm_ca_file | trim | length > 0
+    fail_msg: OPENBOT_PVE_CA_FILE in config/openbot.env is empty. Set it to the Proxmox CA certificate file; the play stops before any Proxmox API call.
+
+# The module's own no_log on token_secret keeps the token out of the result.
+- name: Run the requested OpenBot VM lifecycle action
+  pve_worker_vm:
+    action: "{{ openbot_action }}"
+    api_url: "{{ openbot_vm_api_url }}"
+    ca_file: "{{ openbot_vm_ca_file }}"
+    token_id: "{{ openbot_vm_token_id }}"
+    token_secret: "{{ openbot_vm_token_secret }}"
+    node: "{{ openbot_vm_node }}"
+    vmid: "{{ openbot_vm_vmid | int }}"
+    name: "{{ openbot_vm_name }}"
+    storage: "{{ openbot_vm_storage }}"
+    bridge: "{{ openbot_vm_bridge }}"
+    image_volid: "{{ openbot_vm_image_volid }}"
+    image_size: "{{ openbot_vm_image_size | int }}"
+    ci_user: "{{ openbot_vm_ci_user }}"
+    ssh_key: "{{ openbot_vm_ssh_key }}"
+    ipv4_cidr: "{{ openbot_vm_ipv4_cidr }}"
+    gateway: "{{ openbot_vm_gateway }}"
+    nameserver: "{{ openbot_vm_nameserver }}"
+    vm_type: openbot
+    peer_vmid: "{{ openbot_vm_worker_vmid }}"
+    peer_name: "{{ openbot_vm_worker_name }}"
+    confirm: "{{ openbot_vm_confirm }}"

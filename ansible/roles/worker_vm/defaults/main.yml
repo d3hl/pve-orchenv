@@ -17,5 +17,8 @@ worker_vm_ssh_key: "{{ lookup('ansible.builtin.ini', 'WORKER_SSH_KEY type=proper
 worker_vm_ipv4_cidr: "{{ lookup('ansible.builtin.ini', 'WORKER_IPV4_CIDR type=properties file=' ~ worker_vm_env_file) }}"
 worker_vm_gateway: "{{ lookup('ansible.builtin.ini', 'WORKER_GATEWAY type=properties file=' ~ worker_vm_env_file) }}"
 worker_vm_nameserver: "{{ lookup('ansible.builtin.ini', 'WORKER_NAMESERVER type=properties file=' ~ worker_vm_env_file) }}"
+# Both empty or absent means no OpenBot VM is configured beside the worker.
+worker_vm_openbot_vmid: "{{ lookup('ansible.builtin.ini', 'WORKER_OPENBOT_VMID type=properties file=' ~ worker_vm_env_file) }}"
+worker_vm_openbot_name: "{{ lookup('ansible.builtin.ini', 'WORKER_OPENBOT_NAME type=properties file=' ~ worker_vm_env_file) }}"
 worker_vm_token_secret: "{{ lookup('ansible.builtin.env', 'WORKER_PVE_TOKEN_SECRET') }}"
 worker_vm_confirm: "{{ worker_confirm | default('') }}"
