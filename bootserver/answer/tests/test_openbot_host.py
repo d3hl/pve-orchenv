@@ -6,6 +6,7 @@ loaded as YAML, and every behaviour is checked against fictional values only.
 from __future__ import annotations
 
 import ast
+import copy
 import re
 from pathlib import Path
 
@@ -302,6 +303,110 @@ def non_comment_lines(text):
         for line in text.splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
+
+
+def update_request_check_fails(failed_when, register_name, item, lines, rc=0) -> bool:
+    return holds(
+        failed_when,
+        {
+            "item": item,
+            register_name: {"rc": rc, "stdout_lines": lines},
+        },
+    )
+
+
+def update_request_unit_violations(tasks) -> list[str]:
+    violations = []
+    for module, arguments, task in tasks:
+        mentions = "openbot-update-request" in str(arguments) or (
+            "openbot-update-request" in str(task.get("loop"))
+        )
+        if not mentions:
+            continue
+        name = task.get("name")
+        if isinstance(arguments, dict):
+            if "masked" in arguments:
+                violations.append(f"{name!r} sets masked")
+            if arguments.get("state") == "absent":
+                violations.append(f"{name!r} sets state absent")
+            if module == "ansible.builtin.command":
+                for item in arguments.get("argv") or []:
+                    if isinstance(item, str) and (item == "rm" or "mask" in item):
+                        violations.append(f"{name!r} runs command argument {item!r}")
+    return violations
+
+
+UPDATE_REQUEST_CHECK_PASS_CASES = [
+    (
+        "openbot-update-request.path",
+        [
+            "ActiveState=inactive",
+            "DropInPaths=/etc/systemd/system/openbot-update-request.path.d/50-openbot-host.conf",
+        ],
+        0,
+    ),
+    (
+        "openbot-update-request.service",
+        [
+            "ActiveState=inactive",
+            "DropInPaths=/etc/systemd/system/openbot-update-request.service.d/50-openbot-host.conf",
+        ],
+        0,
+    ),
+    (
+        "openbot-update-request.path",
+        [
+            "ActiveState=inactive",
+            "DropInPaths=/usr/lib/systemd/system/openbot-update-request.path.d/10-vendor.conf "
+            "/etc/systemd/system/openbot-update-request.path.d/50-openbot-host.conf",
+        ],
+        0,
+    ),
+]
+
+UPDATE_REQUEST_CHECK_FAIL_CASES = [
+    (
+        "openbot-update-request.path",
+        [
+            "ActiveState=active",
+            "DropInPaths=/etc/systemd/system/openbot-update-request.path.d/50-openbot-host.conf",
+        ],
+        0,
+    ),
+    (
+        "openbot-update-request.path",
+        [
+            "ActiveState=activating",
+            "DropInPaths=/etc/systemd/system/openbot-update-request.path.d/50-openbot-host.conf",
+        ],
+        0,
+    ),
+    (
+        "openbot-update-request.path",
+        [
+            "DropInPaths=/etc/systemd/system/openbot-update-request.path.d/50-openbot-host.conf"
+        ],
+        0,
+    ),
+    ("openbot-update-request.path", ["ActiveState=inactive", "DropInPaths="], 0),
+    ("openbot-update-request.path", ["ActiveState=inactive"], 0),
+    (
+        "openbot-update-request.path",
+        [
+            "ActiveState=inactive",
+            "DropInPaths=/etc/systemd/system/openbot-update-request.service.d/50-openbot-host.conf",
+        ],
+        0,
+    ),
+    (
+        "openbot-update-request.path",
+        [
+            "ActiveState=inactive",
+            "DropInPaths=/etc/systemd/system/openbot-update-request.path.d/50-openbot-host.conf",
+        ],
+        1,
+    ),
+]
 
 
 def task_in(path, name):
@@ -817,22 +922,36 @@ def test_signal_override():
             render("openbot-override.conf.j2", {"openbot_host_signal_url": bad})
 
 
+def test_update_request_block_drop_in():
+    template = TEMPLATES / "openbot-update-request-block.conf.j2"
+    raw = template.read_text()
+    assert "{{" not in raw
+    assert "{%" not in raw
+    assert non_comment_lines(raw) == ["[Unit]", "ConditionPathExists=!/"]
+    assert non_comment_lines(render(template.name)) == ["[Unit]", "ConditionPathExists=!/"]
+
+
 def test_install_tasks_in_order():
     tasks = list(tasks_of(TASKS / "install.yml"))
     assert [task.get("name") for _, _, task in tasks] == [
         "Create the OpenBot service override directory",
         "Write the OpenBot service override",
+        "Create the OpenBot update request drop-in directories",
+        "Write the OpenBot update request drop-ins",
+        "Reload systemd for the OpenBot update request drop-ins",
         "Create the OpenBot release directories",
         "Download the pinned OpenBot AppImage",
         "Unpack the OpenBot AppImage",
         "Run the OpenBot setup script from the release",
         "Disable and stop the OpenBot update timer",
+        "Stop the OpenBot update request path",
         "Restart OpenBot with the service override",
         "Read the OpenBot main process",
         "Read the OpenBot process environment",
         "Check the running OpenBot has the Signal address",
         "Read the OpenBot update timer state",
         "Check the OpenBot update timer is disabled and stopped",
+        "Check the OpenBot update request units are inactive and blocked",
         "Read the OpenBot service user groups",
         "Check the OpenBot service user has no other group",
     ]
@@ -864,6 +983,47 @@ def test_install_tasks_in_order():
         "state": "directory",
         "owner": "root",
         "group": "root",
+        "mode": "0755",
+    }
+    assert task["loop"] == [
+        "/etc/systemd/system/openbot-update-request.path.d",
+        "/etc/systemd/system/openbot-update-request.service.d",
+    ]
+
+    module, arguments, task = tasks[3]
+    assert module == "ansible.builtin.template"
+    assert arguments == {
+        "src": "openbot-update-request-block.conf.j2",
+        "dest": "{{ item }}/50-openbot-host.conf",
+        "owner": "root",
+        "group": "root",
+        "mode": "0644",
+    }
+    assert task["loop"] == [
+        "/etc/systemd/system/openbot-update-request.path.d",
+        "/etc/systemd/system/openbot-update-request.service.d",
+    ]
+
+    module, arguments, task = tasks[4]
+    assert module == "ansible.builtin.systemd_service"
+    assert arguments == {"daemon_reload": True}
+    assert "name" not in arguments
+    assert "state" not in arguments
+    assert "when" not in task
+
+    names = [task.get("name") for _, _, task in tasks]
+    setup_index = names.index("Run the OpenBot setup script from the release")
+    assert names.index("Create the OpenBot update request drop-in directories") < setup_index
+    assert names.index("Write the OpenBot update request drop-ins") < setup_index
+    assert names.index("Reload systemd for the OpenBot update request drop-ins") < setup_index
+
+    module, arguments, task = tasks[5]
+    assert module == "ansible.builtin.file"
+    assert arguments == {
+        "path": "{{ item }}",
+        "state": "directory",
+        "owner": "root",
+        "group": "root",
         "mode": "0700",
     }
     assert task["loop"] == [
@@ -871,7 +1031,7 @@ def test_install_tasks_in_order():
         "{{ openbot_host_release_dir }}",
     ]
 
-    module, arguments, task = tasks[3]
+    module, arguments, task = tasks[6]
     assert module == "ansible.builtin.get_url"
     assert arguments == {
         "url": "{{ openbot_host_appimage_url }}",
@@ -882,7 +1042,7 @@ def test_install_tasks_in_order():
         "mode": "0700",
     }
 
-    module, arguments, task = tasks[4]
+    module, arguments, task = tasks[7]
     assert module == "ansible.builtin.command"
     assert arguments == {
         "argv": ["{{ openbot_host_appimage }}", "--appimage-extract"],
@@ -890,7 +1050,7 @@ def test_install_tasks_in_order():
         "creates": "{{ openbot_host_setup_script }}",
     }
 
-    module, arguments, task = tasks[5]
+    module, arguments, task = tasks[8]
     assert module == "ansible.builtin.command"
     assert arguments["argv"] == [
         "/usr/bin/bash",
@@ -902,7 +1062,7 @@ def test_install_tasks_in_order():
     assert task["changed_when"] is True
     assert "when" not in task
 
-    module, arguments, task = tasks[6]
+    module, arguments, task = tasks[9]
     assert module == "ansible.builtin.systemd_service"
     assert arguments == {
         "name": "openbot-update.timer",
@@ -912,7 +1072,20 @@ def test_install_tasks_in_order():
     assert "masked" not in arguments
     assert "when" not in task
 
-    module, arguments, task = tasks[7]
+    module, arguments, task = tasks[10]
+    assert module == "ansible.builtin.systemd_service"
+    assert arguments == {
+        "name": "openbot-update-request.path",
+        "state": "stopped",
+    }
+    assert "enabled" not in arguments
+    assert "masked" not in arguments
+    assert "when" not in task
+    assert names.index("Run the OpenBot setup script from the release") < names.index(
+        "Stop the OpenBot update request path"
+    ) < names.index("Restart OpenBot with the service override")
+
+    module, arguments, task = tasks[11]
     assert module == "ansible.builtin.systemd_service"
     assert arguments == {
         "name": "openbot.service",
@@ -920,7 +1093,7 @@ def test_install_tasks_in_order():
         "daemon_reload": True,
     }
 
-    module, arguments, task = tasks[8]
+    module, arguments, task = tasks[12]
     assert module == "ansible.builtin.command"
     assert arguments["argv"] == [
         "/usr/bin/systemctl",
@@ -935,7 +1108,7 @@ def test_install_tasks_in_order():
     assert task["retries"] == 12
     assert task["delay"] == 5
 
-    module, arguments, task = tasks[9]
+    module, arguments, task = tasks[13]
     assert module == "ansible.builtin.command"
     argv = arguments["argv"]
     assert argv[:3] == ["/usr/bin/python3", "-I", "-c"]
@@ -948,13 +1121,13 @@ def test_install_tasks_in_order():
     assert task["register"] == "openbot_host_process_env"
     assert task["changed_when"] is False
 
-    module, arguments, task = tasks[10]
+    module, arguments, task = tasks[14]
     assert module == "ansible.builtin.assert"
     assert arguments["that"] == [
         "('OPENBOT_REMOTE_SIGNAL_URL=' ~ openbot_host_signal_url) in openbot_host_process_env.stdout_lines"
     ]
 
-    module, arguments, task = tasks[11]
+    module, arguments, task = tasks[15]
     assert module == "ansible.builtin.command"
     assert arguments["argv"] == [
         "/usr/bin/systemctl",
@@ -966,14 +1139,37 @@ def test_install_tasks_in_order():
     assert task["register"] == "openbot_host_timer_state"
     assert task["changed_when"] is False
 
-    module, arguments, task = tasks[12]
+    module, arguments, task = tasks[16]
     assert module == "ansible.builtin.assert"
     assert arguments["that"] == [
         "'UnitFileState=disabled' in openbot_host_timer_state.stdout_lines",
         "'ActiveState=inactive' in openbot_host_timer_state.stdout_lines",
     ]
 
-    module, arguments, task = tasks[13]
+    module, arguments, task = tasks[17]
+    assert module == "ansible.builtin.command"
+    assert arguments["argv"] == [
+        "/usr/bin/systemctl",
+        "show",
+        "{{ item }}",
+        "--property=ActiveState",
+        "--property=DropInPaths",
+    ]
+    assert task["loop"] == [
+        "openbot-update-request.path",
+        "openbot-update-request.service",
+    ]
+    assert task["register"] == "openbot_host_update_request_state"
+    assert task["changed_when"] is False
+    assert " ".join(task["failed_when"].split()) == (
+        "openbot_host_update_request_state.rc != 0 or "
+        "'ActiveState=inactive' not in openbot_host_update_request_state.stdout_lines or "
+        "('/etc/systemd/system/' ~ item ~ '.d/50-openbot-host.conf') not in "
+        "(openbot_host_update_request_state.stdout_lines | select('match', '^DropInPaths=') | "
+        "map('regex_replace', '^DropInPaths=', '') | join(' ') | split(' '))"
+    )
+
+    module, arguments, task = tasks[18]
     assert module == "ansible.builtin.command"
     assert arguments["argv"] == [
         "/usr/bin/id",
@@ -983,7 +1179,7 @@ def test_install_tasks_in_order():
     assert task["register"] == "openbot_host_service_groups"
     assert task["changed_when"] is False
 
-    module, arguments, task = tasks[14]
+    module, arguments, task = tasks[19]
     assert module == "ansible.builtin.assert"
     assert arguments["that"] == [
         "openbot_host_service_groups.stdout | trim == openbot_host_service_user"
@@ -1024,6 +1220,54 @@ def test_timer_check():
     assert not passes(["UnitFileState=enabled", "ActiveState=inactive"])
     assert not passes(["UnitFileState=masked", "ActiveState=inactive"])
     assert not passes(["UnitFileState=disabled", "ActiveState=active"])
+
+
+def test_update_request_check():
+    _, _, task = task_in(
+        TASKS / "install.yml",
+        "Check the OpenBot update request units are inactive and blocked",
+    )
+    for item, lines, rc in UPDATE_REQUEST_CHECK_PASS_CASES:
+        assert (
+            update_request_check_fails(
+                task["failed_when"],
+                "openbot_host_update_request_state",
+                item,
+                lines,
+                rc=rc,
+            )
+            is False
+        )
+    for item, lines, rc in UPDATE_REQUEST_CHECK_FAIL_CASES:
+        assert (
+            update_request_check_fails(
+                task["failed_when"],
+                "openbot_host_update_request_state",
+                item,
+                lines,
+                rc=rc,
+            )
+            is True
+        )
+
+
+def test_update_request_units_never_masked_or_removed():
+    role_triples = [
+        (module, arguments, task) for _, module, arguments, task in role_tasks()
+    ]
+    assert update_request_unit_violations(role_triples) == []
+
+    install_tasks = copy.deepcopy(list(tasks_of(TASKS / "install.yml")))
+    for _, arguments, task in install_tasks:
+        if task.get("name") == "Stop the OpenBot update request path":
+            arguments["masked"] = True
+    assert update_request_unit_violations(install_tasks)
+
+    install_tasks = copy.deepcopy(list(tasks_of(TASKS / "install.yml")))
+    for _, arguments, task in install_tasks:
+        if task.get("name") == "Create the OpenBot update request drop-in directories":
+            arguments["state"] = "absent"
+    assert update_request_unit_violations(install_tasks)
 
 
 def test_install_never_uses_latest_or_public_installer():
@@ -1243,6 +1487,7 @@ def test_verify_task_order():
     assert [task["name"] for task in play["tasks"]] == [
         "Check the installed OpenBot version",
         "Check the OpenBot update timer is disabled and stopped",
+        "Check the OpenBot update request units are inactive and blocked",
         "Read the OpenBot main process",
         "Check the running OpenBot has the Signal address",
         "Check the OpenBot service user cannot reach the LAN",
@@ -1255,11 +1500,58 @@ def test_verify_task_order():
         "Wait for OpenBot after the reboot",
         "Check the installed OpenBot version after the reboot",
         "Check the OpenBot update timer after the reboot",
+        "Check the OpenBot update request units after the reboot",
         "Read the OpenBot main process after the reboot",
         "Check the Signal address after the reboot",
         "Check the firewall after the reboot",
         "Check the LAN is still blocked after the reboot",
     ]
+
+
+def test_verify_update_request_checks():
+    play = play_tasks(VERIFY_OPENBOT, "Verify the OpenBot host")
+    tasks = {task["name"]: task for task in play["tasks"]}
+    _, role_arguments, role_task = task_in(
+        TASKS / "install.yml",
+        "Check the OpenBot update request units are inactive and blocked",
+    )
+    role_failed_when = role_task["failed_when"]
+    for name in (
+        "Check the OpenBot update request units are inactive and blocked",
+        "Check the OpenBot update request units after the reboot",
+    ):
+        task = tasks[name]
+        module, arguments = module_of(task)
+        assert module == "ansible.builtin.command"
+        assert arguments == role_arguments
+        assert task["loop"] == role_task["loop"]
+        assert task["register"] == "verify_openbot_update_request_state"
+        assert task["changed_when"] is False
+        assert task["failed_when"] == role_failed_when.replace(
+            "openbot_host_update_request_state", "verify_openbot_update_request_state"
+        )
+        for item, lines, rc in UPDATE_REQUEST_CHECK_PASS_CASES:
+            assert (
+                update_request_check_fails(
+                    task["failed_when"],
+                    "verify_openbot_update_request_state",
+                    item,
+                    lines,
+                    rc=rc,
+                )
+                is False
+            )
+        for item, lines, rc in UPDATE_REQUEST_CHECK_FAIL_CASES:
+            assert (
+                update_request_check_fails(
+                    task["failed_when"],
+                    "verify_openbot_update_request_state",
+                    item,
+                    lines,
+                    rc=rc,
+                )
+                is True
+            )
 
 
 def test_verify_probes_run_as_service_user():
