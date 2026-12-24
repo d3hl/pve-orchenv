@@ -1,0 +1,104 @@
+#!/usr/sbin/nft -f
+# Managed by Ansible (openbot_host role). One table, loaded atomically with nft -f.
+{% if openbot_host_dns_ipv4 is not defined
+      or openbot_host_dns_ipv4 is not string
+      or not (openbot_host_dns_ipv4 is match(openbot_host_ipv4_pattern))
+      or openbot_host_dns_ipv4 is search('[\r\n]')
+      or openbot_host_dns_ipv4.startswith('0.')
+      or openbot_host_dns_ipv4.startswith('127.') %}
+{{ openbot_host_refused | mandatory('openbot_host_dns_ipv4 must be one IPv4 host address') }}
+{% endif %}
+{% if openbot_host_ntp_ipv4 is not defined
+      or openbot_host_ntp_ipv4 is not string
+      or not (openbot_host_ntp_ipv4 is match(openbot_host_ipv4_pattern))
+      or openbot_host_ntp_ipv4 is search('[\r\n]')
+      or openbot_host_ntp_ipv4.startswith('0.')
+      or openbot_host_ntp_ipv4.startswith('127.') %}
+{{ openbot_host_refused | mandatory('openbot_host_ntp_ipv4 must be one IPv4 host address') }}
+{% endif %}
+{% if openbot_host_admin_ipv4 is not defined
+      or openbot_host_admin_ipv4 is not string
+      or not (openbot_host_admin_ipv4 is match(openbot_host_ipv4_pattern))
+      or openbot_host_admin_ipv4 is search('[\r\n]')
+      or openbot_host_admin_ipv4.startswith('0.')
+      or openbot_host_admin_ipv4.startswith('127.') %}
+{{ openbot_host_refused | mandatory('openbot_host_admin_ipv4 must be one IPv4 host address') }}
+{% endif %}
+{% if openbot_host_never_allow is not defined
+      or openbot_host_never_allow is string
+      or openbot_host_never_allow | length == 0
+      or openbot_host_never_allow | reject('match', openbot_host_ipv4_pattern) | list | length > 0
+      or openbot_host_never_allow | select('search', '[\r\n]') | list | length > 0
+      or openbot_host_never_allow | select('match', '^(0|127)[.]') | list | length > 0
+      or (openbot_host_never_allow | unique | list | length) != (openbot_host_never_allow | length) %}
+{{ openbot_host_refused | mandatory('openbot_host_never_allow must list unique IPv4 host addresses other than 0. and 127. addresses') }}
+{% endif %}
+{% if openbot_host_lan_allow is not defined
+      or openbot_host_lan_allow is string %}
+{{ openbot_host_refused | mandatory('openbot_host_lan_allow must be a list of IPv4 address:TCP port pairs') }}
+{% endif %}
+{% if openbot_host_lan_allow is defined
+      and openbot_host_lan_allow is not string
+      and (openbot_host_lan_allow | unique | list | length) != (openbot_host_lan_allow | length) %}
+{{ openbot_host_refused | mandatory('openbot_host_lan_allow must not contain duplicate pairs') }}
+{% endif %}
+{% for entry in openbot_host_lan_allow %}
+{% if entry is not string
+      or not (entry is match(openbot_host_allow_pattern))
+      or entry is search('[\r\n]')
+      or (entry.split(':') | first) in openbot_host_never_allow
+      or (entry.split(':') | first) is match('^(0|127)[.]') %}
+{{ openbot_host_refused | mandatory('every openbot_host_lan_allow entry must be one IPv4 address:TCP port pair not in openbot_host_never_allow') }}
+{% endif %}
+{% endfor %}
+flush ruleset
+
+table inet openbot_host {
+    set blocked_ipv4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+{% for blocked_range in openbot_host_blocked_ranges %}
+            {{ blocked_range }}{% if not loop.last %},{% endif %}
+{% endfor %}
+        }
+    }
+
+    set never_allow_ipv4 {
+        type ipv4_addr
+        elements = {
+{% for address in openbot_host_never_allow %}
+            {{ address }}{% if not loop.last %},{% endif %}
+{% endfor %}
+        }
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iif "lo" accept
+        meta nfproto ipv6 drop
+        ct state established,related accept
+        ip saddr {{ openbot_host_admin_ipv4 }} tcp dport 22 ct state new accept
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+
+    chain output {
+        type filter hook output priority filter; policy drop;
+        oif "lo" accept
+        meta nfproto ipv6 drop
+        ct state established,related accept
+        ip daddr {{ openbot_host_dns_ipv4 }} udp dport 53 accept
+        ip daddr {{ openbot_host_dns_ipv4 }} tcp dport 53 accept
+        ip daddr {{ openbot_host_ntp_ipv4 }} udp dport 123 accept
+{% for entry in openbot_host_lan_allow %}
+        ip daddr {{ entry.split(':') | first }} tcp dport {{ entry.split(':') | last }} accept
+{% endfor %}
+        ip daddr @never_allow_ipv4 drop
+        ip daddr @blocked_ipv4 drop
+        tcp dport { 80, 443, 3478, 5349 } accept
+        udp dport { 3478, 16384-65535 } accept
+    }
+}

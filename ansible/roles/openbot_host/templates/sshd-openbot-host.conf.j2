@@ -1,0 +1,12 @@
+# Managed by Ansible (openbot_host role). The file name sorts before cloud-init's
+# 50-cloud-init.conf, so these settings win: key-only SSH from the admin account.
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AllowUsers {{ openbot_host_admin_user }}
+AllowAgentForwarding no
+AllowTcpForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no

@@ -1,0 +1,64 @@
+---
+# Operator-only: provision, start or destroy the OpenBot VM, or configure the
+# OpenBot host as its own VM.
+# Usage (from the repository root), with the token secret injected by 1Password for
+# lifecycle actions:
+#   ANSIBLE_CONFIG=ansible/ansible.cfg op run --env-file=config/openbot.op.env -- \
+#     ansible-playbook ansible/openbot.yml -i localhost, -e openbot_action=provision
+#   ... -e openbot_action=start
+#   ... -e openbot_action=destroy -e openbot_confirm=<OpenBot VM name>
+# Configure from the admin machine (SSH is allowed only from there); it reads
+# config/openbot.env and needs no PVE token:
+#   ANSIBLE_CONFIG=ansible/ansible.cfg \
+#     ansible-playbook ansible/openbot.yml -i localhost, -e openbot_action=configure
+# Values come from the gitignored config/openbot.env. Only the operator runs this
+# playbook; no automated workflow does.
+- name: Manage the OpenBot VM
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    openbot_play_env_file: "{{ playbook_dir }}/../config/openbot.env"
+    openbot_play_address: >-
+      {{ lookup('ansible.builtin.ini', 'OPENBOT_IPV4_CIDR type=properties file=' ~ openbot_play_env_file)
+      | split('/') | first }}
+    openbot_play_admin_user: >-
+      {{ lookup('ansible.builtin.ini', 'OPENBOT_CI_USER type=properties file=' ~ openbot_play_env_file) }}
+  pre_tasks:
+    - name: Check the requested OpenBot action
+      ansible.builtin.assert:
+        that:
+          - openbot_action is defined
+          - openbot_action in ['provision', 'start', 'destroy', 'configure']
+        fail_msg: "openbot_action must be provision, start, destroy or configure"
+        quiet: true
+  roles:
+    - role: openbot_vm
+      when: openbot_action != 'configure'
+  tasks:
+    - name: Check the OpenBot host address and admin user
+      ansible.builtin.assert:
+        that:
+          - openbot_play_address is match('^(?:[0-9]{1,3}[.]){3}[0-9]{1,3}$')
+          - openbot_play_address | split('.') | map('int') | select('gt', 255) | list | length == 0
+          - openbot_play_admin_user is match('^[a-z_][a-z0-9_-]{0,31}$')
+          - openbot_play_admin_user != 'root'
+        fail_msg: OPENBOT_IPV4_CIDR and OPENBOT_CI_USER in config/openbot.env must hold one IPv4 host address and the admin user
+        quiet: true
+      when: openbot_action == 'configure'
+
+    - name: Add the OpenBot host for configuration
+      ansible.builtin.add_host:
+        name: openbot-host
+        groups: [openbot_host]
+        ansible_host: "{{ openbot_play_address }}"
+        ansible_user: "{{ openbot_play_admin_user }}"
+      when: openbot_action == 'configure'
+
+- name: Configure the OpenBot host
+  hosts: openbot_host
+  become: true
+  gather_facts: true
+  force_handlers: true
+  roles:
+    - role: openbot_host

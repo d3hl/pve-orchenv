@@ -1,0 +1,11 @@
+---
+# Ubuntu 24.04 ships Python 3.12 with venv; OpenBot only needs these three tools here.
+- name: Install the OpenBot host packages
+  ansible.builtin.apt:
+    name:
+      - nftables
+      - chrony
+      - curl
+    state: present
+    update_cache: true
+    cache_valid_time: 3600

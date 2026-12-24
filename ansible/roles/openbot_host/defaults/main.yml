@@ -1,0 +1,26 @@
+---
+# Operator values from the gitignored config/openbot.env; a missing key stops the run
+# before any change.
+openbot_host_env_file: "{{ playbook_dir }}/../config/openbot.env"
+openbot_host_version: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_VERSION type=properties file=' ~ openbot_host_env_file) }}
+openbot_host_appimage_sha256: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_APPIMAGE_SHA256 type=properties file=' ~ openbot_host_env_file) }}
+openbot_host_auth_api_url: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_AUTH_API_URL type=properties file=' ~ openbot_host_env_file) }}
+openbot_host_signal_url: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_SIGNAL_URL type=properties file=' ~ openbot_host_env_file) }}
+openbot_host_dns_ipv4: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_NAMESERVER type=properties file=' ~ openbot_host_env_file) }}
+openbot_host_ntp_ipv4: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_NTP_IPV4 type=properties file=' ~ openbot_host_env_file) }}
+openbot_host_admin_ipv4: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_ADMIN_IPV4 type=properties file=' ~ openbot_host_env_file) }}
+openbot_host_admin_user: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_CI_USER type=properties file=' ~ openbot_host_env_file) }}
+openbot_host_never_allow: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_NEVER_ALLOW type=properties file=' ~ openbot_host_env_file)
+  | split(',') | map('trim') | reject('equalto', '') | list }}
+openbot_host_lan_allow: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_LAN_ALLOW type=properties file=' ~ openbot_host_env_file)
+  | split(',') | map('trim') | reject('equalto', '') | list }}

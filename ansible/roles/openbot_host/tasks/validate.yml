@@ -1,0 +1,89 @@
+---
+# Fixed validation, run before any change. Missing or malformed operator values stop the
+# run; no value here can widen a firewall rule.
+- name: Require Ubuntu 24.04
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == 'Ubuntu'
+      - ansible_facts.distribution_version == '24.04'
+    fail_msg: the OpenBot host must run Ubuntu 24.04; refusing to continue
+    quiet: true
+
+- name: Validate the pinned OpenBot release
+  ansible.builtin.assert:
+    that:
+      - openbot_host_version is string
+      - openbot_host_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+      - openbot_host_appimage_sha256 is string
+      - openbot_host_appimage_sha256 is match('^[0-9a-f]{64}$')
+    fail_msg: OPENBOT_VERSION must be an exact x.y.z release and OPENBOT_APPIMAGE_SHA256 must be 64 lowercase hex characters
+    quiet: true
+
+- name: Validate the account service and Signal addresses
+  ansible.builtin.assert:
+    that:
+      - openbot_host_auth_api_url is string
+      - openbot_host_auth_api_url is match(openbot_host_auth_url_pattern)
+      - openbot_host_auth_api_url is not search('[\r\n]')
+      - openbot_host_signal_url is string
+      - openbot_host_signal_url is match(openbot_host_signal_url_pattern)
+      - openbot_host_signal_url is not search('[\r\n]')
+    fail_msg: OPENBOT_AUTH_API_URL must be an https origin and OPENBOT_SIGNAL_URL must be a wss address without CR or LF
+    quiet: true
+
+- name: Validate the resolver, NTP and admin addresses
+  ansible.builtin.assert:
+    that:
+      - openbot_host_dns_ipv4 is string
+      - openbot_host_dns_ipv4 is match(openbot_host_ipv4_pattern)
+      - openbot_host_dns_ipv4 is not search('[\r\n]')
+      - not openbot_host_dns_ipv4.startswith('0.')
+      - not openbot_host_dns_ipv4.startswith('127.')
+      - openbot_host_ntp_ipv4 is string
+      - openbot_host_ntp_ipv4 is match(openbot_host_ipv4_pattern)
+      - openbot_host_ntp_ipv4 is not search('[\r\n]')
+      - not openbot_host_ntp_ipv4.startswith('0.')
+      - not openbot_host_ntp_ipv4.startswith('127.')
+      - openbot_host_admin_ipv4 is string
+      - openbot_host_admin_ipv4 is match(openbot_host_ipv4_pattern)
+      - openbot_host_admin_ipv4 is not search('[\r\n]')
+      - not openbot_host_admin_ipv4.startswith('0.')
+      - not openbot_host_admin_ipv4.startswith('127.')
+    fail_msg: OPENBOT_NAMESERVER, OPENBOT_NTP_IPV4 and OPENBOT_ADMIN_IPV4 must each be one IPv4 host address
+    quiet: true
+
+- name: Validate the admin user
+  ansible.builtin.assert:
+    that:
+      - openbot_host_admin_user is string
+      - openbot_host_admin_user is match(openbot_host_admin_user_pattern)
+      - openbot_host_admin_user is not search('[\r\n]')
+      - openbot_host_admin_user not in ['root', openbot_host_service_user]
+    fail_msg: OPENBOT_CI_USER must be a lowercase login name other than root or openbotd
+    quiet: true
+
+- name: Validate the never-allow list
+  ansible.builtin.assert:
+    that:
+      - openbot_host_never_allow is iterable
+      - openbot_host_never_allow is not string
+      - openbot_host_never_allow | length > 0
+      - openbot_host_never_allow | reject('match', openbot_host_ipv4_pattern) | list | length == 0
+      - openbot_host_never_allow | select('search', '[\r\n]') | list | length == 0
+      - openbot_host_never_allow | select('match', '^(0|127)[.]') | list | length == 0
+      - (openbot_host_never_allow | unique | list | length) == (openbot_host_never_allow | length)
+    fail_msg: OPENBOT_NEVER_ALLOW must list non-empty unique IPv4 host addresses other than 0. and 127. addresses
+    quiet: true
+
+- name: Validate the LAN allowlist
+  ansible.builtin.assert:
+    that:
+      - openbot_host_lan_allow is iterable
+      - openbot_host_lan_allow is not string
+      - openbot_host_lan_allow | reject('match', openbot_host_allow_pattern) | list | length == 0
+      - openbot_host_lan_allow | select('search', '[\r\n]') | list | length == 0
+      - openbot_host_lan_allow | map('split', ':') | map('first') | select('in', openbot_host_never_allow) | list | length == 0
+      - openbot_host_lan_allow | map('split', ':') | map('first') | select('match', '^(0|127)[.]') | list | length == 0
+      - (openbot_host_lan_allow | unique | list | length) == (openbot_host_lan_allow | length)
+    fail_msg: OPENBOT_LAN_ALLOW must list unique IPv4 address:TCP port pairs not in OPENBOT_NEVER_ALLOW
+    quiet: true

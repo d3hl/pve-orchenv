@@ -1,0 +1,16 @@
+---
+- name: Install the OpenBot host sshd drop-in
+  ansible.builtin.template:
+    src: sshd-openbot-host.conf.j2
+    dest: /etc/ssh/sshd_config.d/10-openbot-host.conf
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Reload ssh
+
+- name: Validate the sshd configuration
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/sshd
+      - -t
+  changed_when: false

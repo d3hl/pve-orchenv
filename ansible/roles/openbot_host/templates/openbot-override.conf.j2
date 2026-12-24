@@ -1,0 +1,14 @@
+# Managed by Ansible (openbot_host role). OpenBot reads the Signal address from this
+# systemd override, not from the setup script's environment file; nftables must be up
+# before OpenBot starts.
+{% if openbot_host_signal_url is not defined
+      or openbot_host_signal_url is not string
+      or not (openbot_host_signal_url is match(openbot_host_signal_url_pattern))
+      or openbot_host_signal_url is search('[\r\n]') %}
+{{ openbot_host_refused | mandatory('openbot_host_signal_url must be one wss address without CR or LF') }}
+{% endif %}
+[Unit]
+Requires=nftables.service
+After=nftables.service
+[Service]
+Environment="OPENBOT_REMOTE_SIGNAL_URL={{ openbot_host_signal_url }}"

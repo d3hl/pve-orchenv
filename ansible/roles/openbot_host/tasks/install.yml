@@ -1,0 +1,138 @@
+---
+# Install one pinned OpenBot release natively from its AppImage and run the setup
+# script shipped inside it, then prove the service and timer state.
+- name: Create the OpenBot service override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/openbot.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write the OpenBot service override
+  ansible.builtin.template:
+    src: openbot-override.conf.j2
+    dest: /etc/systemd/system/openbot.service.d/50-openbot-host.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the OpenBot release directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  loop:
+    - "{{ openbot_host_release_root }}"
+    - "{{ openbot_host_release_dir }}"
+
+- name: Download the pinned OpenBot AppImage
+  ansible.builtin.get_url:
+    url: "{{ openbot_host_appimage_url }}"
+    dest: "{{ openbot_host_appimage }}"
+    checksum: "sha256:{{ openbot_host_appimage_sha256 }}"
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Unpack the OpenBot AppImage
+  ansible.builtin.command:
+    argv:
+      - "{{ openbot_host_appimage }}"
+      - --appimage-extract
+    chdir: "{{ openbot_host_release_dir }}"
+    creates: "{{ openbot_host_setup_script }}"
+
+- name: Run the OpenBot setup script from the release
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/bash
+      - "{{ openbot_host_setup_script }}"
+      - "{{ openbot_host_service_user }}"
+      - "{{ openbot_host_unpacked }}"
+      - "{{ openbot_host_auth_api_url }}"
+  changed_when: true
+
+- name: Disable and stop the OpenBot update timer
+  ansible.builtin.systemd_service:
+    name: openbot-update.timer
+    enabled: false
+    state: stopped
+
+- name: Restart OpenBot with the service override
+  ansible.builtin.systemd_service:
+    name: openbot.service
+    state: restarted
+    daemon_reload: true
+
+- name: Read the OpenBot main process
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/systemctl
+      - show
+      - openbot.service
+      - --property=MainPID
+      - --value
+  register: openbot_host_main_pid
+  changed_when: false
+  until: "openbot_host_main_pid.stdout is match('^[1-9][0-9]*$')"
+  retries: 12
+  delay: 5
+
+- name: Read the OpenBot process environment
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - |
+        import sys
+        data = open("/proc/" + sys.argv[1] + "/environ", "rb").read()
+        print("\n".join(item.decode() for item in data.split(b"\0") if item))
+      - "{{ openbot_host_main_pid.stdout }}"
+  register: openbot_host_process_env
+  changed_when: false
+
+- name: Check the running OpenBot has the Signal address
+  ansible.builtin.assert:
+    that:
+      - "('OPENBOT_REMOTE_SIGNAL_URL=' ~ openbot_host_signal_url) in openbot_host_process_env.stdout_lines"
+    fail_msg: the running OpenBot service must have OPENBOT_REMOTE_SIGNAL_URL set to the configured Signal address
+    quiet: true
+
+- name: Read the OpenBot update timer state
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/systemctl
+      - show
+      - openbot-update.timer
+      - --property=UnitFileState
+      - --property=ActiveState
+  register: openbot_host_timer_state
+  changed_when: false
+
+- name: Check the OpenBot update timer is disabled and stopped
+  ansible.builtin.assert:
+    that:
+      - "'UnitFileState=disabled' in openbot_host_timer_state.stdout_lines"
+      - "'ActiveState=inactive' in openbot_host_timer_state.stdout_lines"
+    fail_msg: the OpenBot update timer must be disabled and stopped, not masked
+    quiet: true
+
+- name: Read the OpenBot service user groups
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/id
+      - -nG
+      - "{{ openbot_host_service_user }}"
+  register: openbot_host_service_groups
+  changed_when: false
+
+- name: Check the OpenBot service user has no other group
+  ansible.builtin.assert:
+    that:
+      - openbot_host_service_groups.stdout | trim == openbot_host_service_user
+    fail_msg: the OpenBot service user must only belong to its own primary group
+    quiet: true
