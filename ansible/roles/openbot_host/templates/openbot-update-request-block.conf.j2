@@ -1,0 +1,5 @@
+# Managed by Ansible (openbot_host role). ConditionPathExists=!/ is never true, so
+# systemd skips every start of this OpenBot update request unit and the VM stays on
+# the release pinned in config/openbot.env.
+[Unit]
+ConditionPathExists=!/

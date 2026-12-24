@@ -1,8 +1,8 @@
 ---
 # Operator-only live check for the OpenBot host. It adds the host from config/openbot.env,
 # probes as the OpenBot service identity, checks the pinned version, timer, Signal
-# address and firewall, and reboots once. It otherwise changes nothing.
-# Run from the repository root: ansible-playbook ansible/tests/verify_openbot.yml
+# address, update request units and firewall, and reboots once. It otherwise changes
+# nothing. Run from the repository root: ansible-playbook ansible/tests/verify_openbot.yml
 - name: Resolve the OpenBot host
   hosts: localhost
   connection: local
@@ -82,6 +82,26 @@
       failed_when: >-
         'UnitFileState=disabled' not in verify_openbot_timer_state.stdout_lines
         or 'ActiveState=inactive' not in verify_openbot_timer_state.stdout_lines
+
+    - name: Check the OpenBot update request units are inactive and blocked
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - show
+          - "{{ item }}"
+          - --property=ActiveState
+          - --property=DropInPaths
+      loop:
+        - openbot-update-request.path
+        - openbot-update-request.service
+      register: verify_openbot_update_request_state
+      changed_when: false
+      failed_when: >-
+        verify_openbot_update_request_state.rc != 0
+        or 'ActiveState=inactive' not in verify_openbot_update_request_state.stdout_lines
+        or ('/etc/systemd/system/' ~ item ~ '.d/50-openbot-host.conf') not in
+        (verify_openbot_update_request_state.stdout_lines | select('match', '^DropInPaths=')
+        | map('regex_replace', '^DropInPaths=', '') | join(' ') | split(' '))
 
     - name: Read the OpenBot main process
       ansible.builtin.command:
@@ -264,6 +284,26 @@
       failed_when: >-
         'UnitFileState=disabled' not in verify_openbot_timer_state.stdout_lines
         or 'ActiveState=inactive' not in verify_openbot_timer_state.stdout_lines
+
+    - name: Check the OpenBot update request units after the reboot
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - show
+          - "{{ item }}"
+          - --property=ActiveState
+          - --property=DropInPaths
+      loop:
+        - openbot-update-request.path
+        - openbot-update-request.service
+      register: verify_openbot_update_request_state
+      changed_when: false
+      failed_when: >-
+        verify_openbot_update_request_state.rc != 0
+        or 'ActiveState=inactive' not in verify_openbot_update_request_state.stdout_lines
+        or ('/etc/systemd/system/' ~ item ~ '.d/50-openbot-host.conf') not in
+        (verify_openbot_update_request_state.stdout_lines | select('match', '^DropInPaths=')
+        | map('regex_replace', '^DropInPaths=', '') | join(' ') | split(' '))
 
     - name: Read the OpenBot main process after the reboot
       ansible.builtin.command:

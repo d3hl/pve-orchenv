@@ -17,6 +17,32 @@
     group: root
     mode: "0644"
 
+- name: Create the OpenBot update request drop-in directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/systemd/system/openbot-update-request.path.d
+    - /etc/systemd/system/openbot-update-request.service.d
+
+- name: Write the OpenBot update request drop-ins
+  ansible.builtin.template:
+    src: openbot-update-request-block.conf.j2
+    dest: "{{ item }}/50-openbot-host.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - /etc/systemd/system/openbot-update-request.path.d
+    - /etc/systemd/system/openbot-update-request.service.d
+
+- name: Reload systemd for the OpenBot update request drop-ins
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
 - name: Create the OpenBot release directories
   ansible.builtin.file:
     path: "{{ item }}"
@@ -59,6 +85,11 @@
   ansible.builtin.systemd_service:
     name: openbot-update.timer
     enabled: false
+    state: stopped
+
+- name: Stop the OpenBot update request path
+  ansible.builtin.systemd_service:
+    name: openbot-update-request.path
     state: stopped
 
 - name: Restart OpenBot with the service override
@@ -120,6 +151,26 @@
       - "'ActiveState=inactive' in openbot_host_timer_state.stdout_lines"
     fail_msg: the OpenBot update timer must be disabled and stopped, not masked
     quiet: true
+
+- name: Check the OpenBot update request units are inactive and blocked
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/systemctl
+      - show
+      - "{{ item }}"
+      - --property=ActiveState
+      - --property=DropInPaths
+  loop:
+    - openbot-update-request.path
+    - openbot-update-request.service
+  register: openbot_host_update_request_state
+  changed_when: false
+  failed_when: >-
+    openbot_host_update_request_state.rc != 0
+    or 'ActiveState=inactive' not in openbot_host_update_request_state.stdout_lines
+    or ('/etc/systemd/system/' ~ item ~ '.d/50-openbot-host.conf') not in
+    (openbot_host_update_request_state.stdout_lines | select('match', '^DropInPaths=')
+    | map('regex_replace', '^DropInPaths=', '') | join(' ') | split(' '))
 
 - name: Read the OpenBot service user groups
   ansible.builtin.command:
