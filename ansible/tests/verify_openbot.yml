@@ -1,0 +1,343 @@
+---
+# Operator-only live check for the OpenBot host. It adds the host from config/openbot.env,
+# probes as the OpenBot service identity, checks the pinned version, timer, Signal
+# address and firewall, and reboots once. It otherwise changes nothing.
+# Run from the repository root: ansible-playbook ansible/tests/verify_openbot.yml
+- name: Resolve the OpenBot host
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    verify_openbot_env_file: "{{ playbook_dir }}/../../config/openbot.env"
+  tasks:
+    - name: Read the OpenBot address and configuration
+      ansible.builtin.set_fact:
+        verify_openbot_address: >-
+          {{ lookup('ansible.builtin.ini', 'OPENBOT_IPV4_CIDR type=properties file=' ~ verify_openbot_env_file)
+          | split('/') | first }}
+        verify_openbot_gateway: >-
+          {{ lookup('ansible.builtin.ini', 'OPENBOT_GATEWAY type=properties file=' ~ verify_openbot_env_file) }}
+        verify_openbot_admin_user: >-
+          {{ lookup('ansible.builtin.ini', 'OPENBOT_CI_USER type=properties file=' ~ verify_openbot_env_file) }}
+        verify_openbot_version: >-
+          {{ lookup('ansible.builtin.ini', 'OPENBOT_VERSION type=properties file=' ~ verify_openbot_env_file) }}
+        verify_openbot_signal_url: >-
+          {{ lookup('ansible.builtin.ini', 'OPENBOT_SIGNAL_URL type=properties file=' ~ verify_openbot_env_file) }}
+        verify_openbot_never_allow: >-
+          {{ lookup('ansible.builtin.ini', 'OPENBOT_NEVER_ALLOW type=properties file=' ~ verify_openbot_env_file)
+          | split(',') | map('trim') | reject('equalto', '') | list }}
+
+    - name: Add the OpenBot host for verification
+      ansible.builtin.add_host:
+        name: openbot-host
+        groups: [openbot_host]
+        ansible_host: "{{ verify_openbot_address }}"
+        ansible_user: "{{ verify_openbot_admin_user }}"
+        verify_openbot_address: "{{ verify_openbot_address }}"
+        verify_openbot_gateway: "{{ verify_openbot_gateway }}"
+        verify_openbot_admin_user: "{{ verify_openbot_admin_user }}"
+        verify_openbot_version: "{{ verify_openbot_version }}"
+        verify_openbot_signal_url: "{{ verify_openbot_signal_url }}"
+        verify_openbot_never_allow: "{{ verify_openbot_never_allow }}"
+
+- name: Verify the OpenBot host
+  hosts: openbot_host
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../roles/openbot_host/vars/main.yml
+  tasks:
+    - name: Check the installed OpenBot version
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import glob
+            import re
+            for path in sorted(glob.glob("/opt/OpenBot/app/*.desktop")):
+                match = re.search(r"^X-AppImage-Version=(.*)$", open(path, encoding="utf-8").read(), re.M)
+                if match:
+                    print(match.group(1).strip())
+                    break
+            else:
+                raise SystemExit("no desktop entry declares X-AppImage-Version")
+      register: verify_openbot_installed_version
+      changed_when: false
+      failed_when: >-
+        verify_openbot_installed_version.rc != 0
+        or verify_openbot_installed_version.stdout | trim != verify_openbot_version
+
+    - name: Check the OpenBot update timer is disabled and stopped
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - show
+          - openbot-update.timer
+          - --property=UnitFileState
+          - --property=ActiveState
+      register: verify_openbot_timer_state
+      changed_when: false
+      failed_when: >-
+        'UnitFileState=disabled' not in verify_openbot_timer_state.stdout_lines
+        or 'ActiveState=inactive' not in verify_openbot_timer_state.stdout_lines
+
+    - name: Read the OpenBot main process
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - show
+          - openbot.service
+          - --property=MainPID
+          - --value
+      register: verify_openbot_main_pid
+      changed_when: false
+      until: "verify_openbot_main_pid.stdout is match('^[1-9][0-9]*$')"
+      retries: 12
+      delay: 5
+
+    - name: Check the running OpenBot has the Signal address
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import sys
+            data = open("/proc/" + sys.argv[1] + "/environ", "rb").read()
+            print("\n".join(item.decode() for item in data.split(b"\0") if item))
+          - "{{ verify_openbot_main_pid.stdout }}"
+      register: verify_openbot_process_env
+      changed_when: false
+      failed_when: >-
+        verify_openbot_process_env.rc != 0
+        or ('OPENBOT_REMOTE_SIGNAL_URL=' ~ verify_openbot_signal_url) not in verify_openbot_process_env.stdout_lines
+
+    - name: Check the OpenBot service user cannot reach the LAN
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/runuser
+          - -u
+          - "{{ openbot_host_service_user }}"
+          - --
+          - /usr/bin/timeout
+          - "15"
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import socket
+            import sys
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(5)
+            try:
+                sock.connect((sys.argv[1], int(sys.argv[2])))
+            except TimeoutError:
+                sys.exit(10)
+            except PermissionError:
+                sys.exit(12)
+            except ConnectionRefusedError:
+                sys.exit(11)
+            sys.exit(0)
+          - "{{ item[0] }}"
+          - "{{ item[1] }}"
+      loop: >-
+        {{ ([verify_openbot_gateway] + verify_openbot_never_allow + ['10.0.0.1', '172.16.0.1', '192.168.0.1', '100.64.0.1',
+        '169.254.169.254']) | product([22, 80, 443, 8006]) | list }}
+      register: verify_openbot_lan
+      changed_when: false
+      failed_when: verify_openbot_lan.rc not in [10, 12]
+
+    - name: Check the OpenBot service user can reach public HTTPS
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/runuser
+          - -u
+          - "{{ openbot_host_service_user }}"
+          - --
+          - /usr/bin/curl
+          - --silent
+          - --show-error
+          - --output
+          - /dev/null
+          - --max-time
+          - "10"
+          - https://example.com/
+      register: verify_openbot_https
+      changed_when: false
+      failed_when: verify_openbot_https.rc != 0
+
+    - name: Check the OpenBot service user cannot use sudo
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/runuser
+          - -u
+          - "{{ openbot_host_service_user }}"
+          - --
+          - /usr/bin/sudo
+          - -n
+          - "true"
+      register: verify_openbot_sudo
+      changed_when: false
+      failed_when: verify_openbot_sudo.rc == 0
+
+    - name: Check the OpenBot service user has no sudo rule
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/sudo
+          - -l
+          - -U
+          - "{{ openbot_host_service_user }}"
+      register: verify_openbot_sudo_rule
+      changed_when: false
+      failed_when: "'may run' in verify_openbot_sudo_rule.stdout"
+
+    - name: Check the OpenBot service user has no other group
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/id
+          - -nG
+          - "{{ openbot_host_service_user }}"
+      register: verify_openbot_groups
+      changed_when: false
+      failed_when: verify_openbot_groups.stdout | trim != openbot_host_service_user
+
+    - name: Check IPv6 is disabled
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sysctl
+          - -n
+          - net.ipv6.conf.all.disable_ipv6
+      register: verify_openbot_ipv6
+      changed_when: false
+      failed_when: verify_openbot_ipv6.stdout | trim != '1'
+
+    - name: Reboot the OpenBot host
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+
+    - name: Wait for OpenBot after the reboot
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - is-active
+          - openbot.service
+      register: verify_openbot_active
+      changed_when: false
+      until: verify_openbot_active.stdout == 'active'
+      retries: 30
+      delay: 10
+
+    - name: Check the installed OpenBot version after the reboot
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import glob
+            import re
+            for path in sorted(glob.glob("/opt/OpenBot/app/*.desktop")):
+                match = re.search(r"^X-AppImage-Version=(.*)$", open(path, encoding="utf-8").read(), re.M)
+                if match:
+                    print(match.group(1).strip())
+                    break
+            else:
+                raise SystemExit("no desktop entry declares X-AppImage-Version")
+      register: verify_openbot_installed_version
+      changed_when: false
+      failed_when: >-
+        verify_openbot_installed_version.rc != 0
+        or verify_openbot_installed_version.stdout | trim != verify_openbot_version
+
+    - name: Check the OpenBot update timer after the reboot
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - show
+          - openbot-update.timer
+          - --property=UnitFileState
+          - --property=ActiveState
+      register: verify_openbot_timer_state
+      changed_when: false
+      failed_when: >-
+        'UnitFileState=disabled' not in verify_openbot_timer_state.stdout_lines
+        or 'ActiveState=inactive' not in verify_openbot_timer_state.stdout_lines
+
+    - name: Read the OpenBot main process after the reboot
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - show
+          - openbot.service
+          - --property=MainPID
+          - --value
+      register: verify_openbot_main_pid
+      changed_when: false
+      until: "verify_openbot_main_pid.stdout is match('^[1-9][0-9]*$')"
+      retries: 12
+      delay: 5
+
+    - name: Check the Signal address after the reboot
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import sys
+            data = open("/proc/" + sys.argv[1] + "/environ", "rb").read()
+            print("\n".join(item.decode() for item in data.split(b"\0") if item))
+          - "{{ verify_openbot_main_pid.stdout }}"
+      register: verify_openbot_process_env
+      changed_when: false
+      failed_when: >-
+        verify_openbot_process_env.rc != 0
+        or ('OPENBOT_REMOTE_SIGNAL_URL=' ~ verify_openbot_signal_url) not in verify_openbot_process_env.stdout_lines
+
+    - name: Check the firewall after the reboot
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/nft
+          - list
+          - table
+          - inet
+          - openbot_host
+      register: verify_openbot_firewall
+      changed_when: false
+      failed_when: >-
+        verify_openbot_firewall.rc != 0
+        or 'ip daddr @blocked_ipv4 drop' not in verify_openbot_firewall.stdout
+
+    - name: Check the LAN is still blocked after the reboot
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/runuser
+          - -u
+          - "{{ openbot_host_service_user }}"
+          - --
+          - /usr/bin/timeout
+          - "15"
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import socket
+            import sys
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(5)
+            try:
+                sock.connect((sys.argv[1], int(sys.argv[2])))
+            except TimeoutError:
+                sys.exit(10)
+            except PermissionError:
+                sys.exit(12)
+            except ConnectionRefusedError:
+                sys.exit(11)
+            sys.exit(0)
+          - "{{ verify_openbot_gateway }}"
+          - "443"
+      register: verify_openbot_lan_after
+      changed_when: false
+      failed_when: verify_openbot_lan_after.rc not in [10, 12]

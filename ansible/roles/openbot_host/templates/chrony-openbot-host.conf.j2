@@ -1,0 +1,5 @@
+# Managed by Ansible (openbot_host role). One named server, no pool.
+server {{ openbot_host_ntp_ipv4 }} iburst
+driftfile /var/lib/chrony/chrony.drift
+makestep 1.0 3
+rtcsync

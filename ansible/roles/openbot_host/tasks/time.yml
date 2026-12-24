@@ -1,0 +1,15 @@
+---
+- name: Configure the named NTP server
+  ansible.builtin.template:
+    src: chrony-openbot-host.conf.j2
+    dest: /etc/chrony/chrony.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart chrony
+
+- name: Enable chrony
+  ansible.builtin.systemd_service:
+    name: chrony
+    enabled: true
+    state: started

@@ -1,0 +1,21 @@
+---
+- name: Validate the operator values
+  ansible.builtin.import_tasks: validate.yml
+
+- name: Install packages
+  ansible.builtin.import_tasks: packages.yml
+
+- name: Manage accounts
+  ansible.builtin.import_tasks: accounts.yml
+
+- name: Configure SSH
+  ansible.builtin.import_tasks: ssh.yml
+
+- name: Configure time
+  ansible.builtin.import_tasks: time.yml
+
+- name: Configure the firewall
+  ansible.builtin.import_tasks: firewall.yml
+
+- name: Install OpenBot
+  ansible.builtin.import_tasks: install.yml

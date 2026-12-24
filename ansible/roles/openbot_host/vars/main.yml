@@ -1,0 +1,35 @@
+---
+# Role-internal values. Vars (not defaults) so inventory cannot change them.
+openbot_host_service_user: openbotd
+openbot_host_release_root: /var/cache/openbot-host
+openbot_host_release_dir: "{{ openbot_host_release_root }}/{{ openbot_host_appimage_sha256 }}"
+openbot_host_appimage_url: >-
+  https://github.com/openbot-hub/openbot/releases/download/v{{ openbot_host_version }}/OpenBot-{{ openbot_host_version }}-x86_64.AppImage
+openbot_host_appimage: "{{ openbot_host_release_dir }}/OpenBot-{{ openbot_host_version }}-x86_64.AppImage"
+openbot_host_unpacked: "{{ openbot_host_release_dir }}/squashfs-root"
+openbot_host_setup_script: "{{ openbot_host_unpacked }}/resources/hosting/openbot-server-setup"
+# One IPv4 host address, no prefix and no surrounding text.
+openbot_host_ipv4_pattern: >-
+  ^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$
+# One TCP port, 1 to 65535, without leading zeroes.
+openbot_host_port_pattern: '(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|655[0-2][0-9]|6553[0-5])'
+# One IPv4 address and TCP port separated by a colon.
+openbot_host_allow_pattern: "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}\
+  (?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]):(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|655[0-2][0-9]|6553[0-5])$"
+# An https origin, no path, query, user or trailing slash.
+openbot_host_auth_url_pattern: '^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$'
+# A wss origin with optional port and path.
+openbot_host_signal_url_pattern: '^wss://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~/-]*)?$'
+openbot_host_admin_user_pattern: '^[a-z_][a-z0-9_-]{0,31}$'
+# Private and reserved ranges denied to every outbound connection.
+openbot_host_blocked_ranges:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+  - 100.64.0.0/10
+  - 169.254.0.0/16
+  - 0.0.0.0/8
+  - 192.0.0.0/24
+  - 198.18.0.0/15
+  - 224.0.0.0/4
+  - 240.0.0.0/4
