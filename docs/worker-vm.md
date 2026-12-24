@@ -72,7 +72,7 @@ The playbook accepts exactly one action, `worker_action`:
 | Action | What it does |
 |---|---|
 | `provision` | creates the VM from a staged image, or fixes safely fixable drift on the matching VM |
-| `start` | starts the stopped worker VM after the e2e, `onboot` and memory checks pass |
+| `start` | starts the stopped worker VM after the e2e, `onboot` and memory checks in [The OpenBot VM beside the worker](#the-openbot-vm-beside-the-worker) pass |
 | `destroy` | destroys the stopped worker VM after an explicit name confirmation |
 
 Every action first refuses the e2e VMIDs (`9901`, `9902`, `9903`) and VMIDs below `100`,
@@ -104,6 +104,8 @@ WORKER_SSH_KEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFictionalOperatorKey orca@ex
 WORKER_IPV4_CIDR=192.0.2.20/24
 WORKER_GATEWAY=192.0.2.1
 WORKER_NAMESERVER=192.0.2.53
+WORKER_OPENBOT_VMID=121
+WORKER_OPENBOT_NAME=openbot-vm
 ```
 
 `WORKER_PVE_CA_FILE` is required: an empty or whitespace-only value stops the play before
@@ -125,6 +127,25 @@ secret `no_log`, withholds any response or result that contains it, refuses anyt
 other than a UUID secret or a malformed token ID before it opens a connection, and
 always verifies TLS against `WORKER_PVE_CA_FILE`; no option weakens certificate
 checking. The tests never read `config/worker.env` or the 1Password reference file.
+
+### The OpenBot VM beside the worker
+
+`ansible/roles/worker_vm/defaults/main.yml` reads `WORKER_OPENBOT_VMID` and
+`WORKER_OPENBOT_NAME` from `config/worker.env`. Both keys empty or absent means no OpenBot VM
+is configured beside the worker. Otherwise both must be set: one key without the other is
+refused by `parse_peer` with `peer_vmid and peer_name must both be set, or both be empty`.
+The VMID must be a plain positive number, not `9901`-`9903` or below `100`; the name must be
+a safe VM name; and both must differ from `WORKER_VMID` and `WORKER_NAME`.
+
+The `start` action in `ansible/roles/worker_vm/library/pve_worker_vm.py` refuses while e2e
+guests `9901`-`9903` run (`refusing to start the worker VM: e2e guests are running: ...`),
+while any other guest has `onboot=1` (`refusing to start the worker VM: other guests start on boot: ...`)
+unless that guest is exactly the configured OpenBot VM (a QEMU VM with that VMID, that name
+and the `openbot` tag), and when running guests plus the worker's 8192 MiB would exceed the
+13312 MiB ceiling. Worker and OpenBot together need 12288 MiB, so they fit only when nothing
+else runs; the remaining 1024 MiB is all that is left before the ceiling refuses the start.
+A running OpenBot VM is not exempt from the memory check. The OpenBot side mirrors this with
+`OPENBOT_WORKER_VMID` and `OPENBOT_WORKER_NAME` in the [OpenBot VM runbook](openbot-vm.md).
 
 ### Image staging
 
