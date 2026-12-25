@@ -1,9 +1,12 @@
 # OpenBot VM
 
 The OpenBot VM is a separate Ubuntu 24.04 guest on the Proxmox hypervisor, created and run
-by the operator from `ansible/openbot.yml`. Every operator step in this document is unproven
-on a real host: each step is marked `(unproven)` and they are listed together under
-[Not proven here](#not-proven-here). All values below are fictional: host names are under
+by the operator from `ansible/openbot.yml`. The owner ran the proven steps once, by hand, on
+a real host during the go-live on 2026-12-24; each is marked `(proven 2026-12-24)` and they
+are listed together under [Proven on a real host](#proven-on-a-real-host). The remaining
+steps are still marked `(unproven)` and listed under [Not proven here](#not-proven-here).
+Automated tests still prove only the rendered files, templates and the shared module offline
+against a fake Proxmox API. All values below are fictional: host names are under
 `example.test`, the node is `pve1`, the OpenBot VM is VMID `121` named `openbot-vm`, the
 worker VM is VMID `120` named `orca-worker`, the restore-test VM is VMID `131`, and every
 address is from TEST-NET-1 (`192.0.2.0/24`).
@@ -47,7 +50,7 @@ keys are read by `ansible/roles/openbot_host/defaults/main.yml` and checked by
 
 | Key | Fictional example | Rule the code enforces |
 |---|---|---|
-| `OPENBOT_PVE_API_URL` | `https://pve.example.test:8006` | The Proxmox API URL; it must use `https`, name a host, carry no user information, query or fragment, and TLS is always verified against the CA file. |
+| `OPENBOT_PVE_API_URL` | `https://pve.example.test:8006` | The Proxmox API URL; it must use `https`, name a host, carry no user information, query or fragment, and TLS is always verified against the CA file. End the URL at the port (`https://pve.example.test:8006`) and never add `/api2/json`, because the module appends `/api2/json` to the URL itself (`ansible/roles/worker_vm/library/pve_worker_vm.py` line 229: `target = f"{self.prefix}/api2/json{path}"`, where the prefix is the URL's own path). |
 | `OPENBOT_PVE_CA_FILE` | `/etc/pve-orchenv/openbot-ca.pem` | Required. An empty value stops the play before any Proxmox API call with `OPENBOT_PVE_CA_FILE in config/openbot.env is empty. Set it to the Proxmox CA certificate file; the play stops before any Proxmox API call.` The module refuses a path it cannot read before it connects. |
 | `OPENBOT_PVE_TOKEN_ID` | `openbot@pve!openbot` | Must look like `user@realm!name`. |
 | `OPENBOT_NODE` | `pve1` | The Proxmox node that holds the OpenBot VM. |
@@ -121,14 +124,26 @@ The secret must be the UUID Proxmox issued. The module marks it `no_log`, refuse
 non-UUID value before opening a connection, and withholds any response or result that
 contains it. `configure` needs no token and reads no PVE token.
 
+### Proxmox API errors
+
+| Error | Cause and fix |
+|---|---|
+| `HTTP 501 Method 'GET /api2/json/access/permissions' not implemented` | `OPENBOT_PVE_API_URL` ends in `/api2/json`; remove it so the URL ends at the port. |
+| `HTTP 401 Authentication failed!` | Proxmox did not accept the token ID and secret: check `OPENBOT_PVE_TOKEN_ID` and the 1Password field that `config/openbot.op.env` points to for `OPENBOT_PVE_TOKEN_SECRET`. |
+| `HTTP 403 Permission check failed` | A grant is missing, not a wrong token; see [Proxmox token](#proxmox-token). |
+
 ## Proxmox token
 
-(unproven) Give the OpenBot VM a token of its own, never the worker's, following the pattern
+(proven 2026-12-24) Give the OpenBot VM a token of its own, never the worker's, following the pattern
 in [Minimum token privileges](worker-vm.md#minimum-token-privileges). The module and its
 visibility proof are the same as the worker's.
 
 Stated for the owning user `openbot@pve` and the token `openbot@pve!openbot`, with each grant
-given once with `--users` and once with `--tokens`:
+given once with `--users` and once with `--tokens`. Every `pveum` command below uses the
+fictional example values (VMID `121`, storage `local-lvm` and `local`, bridge `vmbr0`, user
+`openbot@pve`, token `openbot@pve!openbot`); replace each of them with your own
+`OPENBOT_VMID`, `OPENBOT_STORAGE`, image storage, `OPENBOT_BRIDGE`, user and token in every
+command. Grant each role to both the user (`--users`) and the token (`--tokens`).
 
 ```sh
 # Fictional values: owning user openbot@pve, token openbot@pve!openbot, OpenBot VMID 121.
@@ -164,7 +179,7 @@ worker's path. `Sys.Audit` on `/access` is read-only and lets the token read the
 list, so the visibility proof can refuse a hidden guest instead of working from a partial
 list. Do not grant the VM write privileges at `/vms`; keep them scoped to the OpenBot path.
 
-(unproven) Check the token's own effective permissions:
+(proven 2026-12-24) Check the token's own effective permissions:
 
 ```sh
 pveum user token permissions openbot@pve openbot
@@ -174,11 +189,17 @@ pvesh get /access/permissions --userid 'openbot@pve!openbot' --output-format jso
 Without `--userid`, `pvesh` shows the caller's permissions, not the token's. The map must
 list `/vms` and `/vms/121` with `VM.Audit` set to `1`, `/access` with `Sys.Audit` present
 (`0` or `1`), `/storage/local-lvm` with `Datastore.AllocateSpace`, `/storage/local` with
-`Datastore.Audit`, and `/sdn/zones/localnetwork/vmbr0` with `SDN.Use`.
+`Datastore.Audit`, and `/sdn/zones/localnetwork/vmbr0` with `SDN.Use`. Before provision, the
+map must also show `VM.Allocate` (as well as `VM.Audit`) on `/vms/<OPENBOT_VMID>` (fictional
+`/vms/121`) and `Datastore.AllocateSpace` on `/storage/<OPENBOT_STORAGE>` (fictional
+`/storage/local-lvm`). A `POST /nodes/<node>/qemu` that returns
+`HTTP 403 Permission check failed` and names no path or privilege points to missing
+`VM.Allocate` on `/vms/<OPENBOT_VMID>`, typically because the grants were copied with the
+example VMID or storage; fix the ACL and rerun the check before provision.
 
 ## Image staging
 
-(unproven) `configure` refuses any system other than Ubuntu 24.04 with
+(proven 2026-12-24) `configure` refuses any system other than Ubuntu 24.04 with
 `the OpenBot host must run Ubuntu 24.04; refusing to continue`, so stage the Ubuntu 24.04
 (noble) cloud image. Download `noble-server-cloudimg-amd64.img`, `SHA256SUMS` and
 `SHA256SUMS.gpg` from <https://cloud-images.ubuntu.com/noble/current/> and verify them:
@@ -214,15 +235,16 @@ Run every command from the repository root on the admin machine whose address is
 `OPENBOT_ADMIN_IPV4`, because the OpenBot firewall allows SSH only from there. Lifecycle
 actions inject `OPENBOT_PVE_TOKEN_SECRET` with `op run`; `configure` needs no token and
 reads no PVE token. The four actions are the ones named in the header of
-`ansible/openbot.yml` (each command is unproven on a real host):
+`ansible/openbot.yml`: `provision`, `start` and `configure` were run once during the
+go-live on 2026-12-24 and `destroy` was not:
 
 ```sh
-# provision (unproven)
+# provision (proven 2026-12-24)
 ANSIBLE_CONFIG=ansible/ansible.cfg \
   op run --env-file=config/openbot.op.env -- \
   ansible-playbook ansible/openbot.yml -i localhost, -e openbot_action=provision
 
-# start (unproven)
+# start (proven 2026-12-24)
 ANSIBLE_CONFIG=ansible/ansible.cfg \
   op run --env-file=config/openbot.op.env -- \
   ansible-playbook ansible/openbot.yml -i localhost, -e openbot_action=start
@@ -233,9 +255,26 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
   ansible-playbook ansible/openbot.yml -i localhost, \
   -e openbot_action=destroy -e openbot_confirm=<OpenBot VM name>
 
-# configure (unproven)
+# configure (proven 2026-12-24)
 ANSIBLE_CONFIG=ansible/ansible.cfg \
   ansible-playbook ansible/openbot.yml -i localhost, -e openbot_action=configure
+```
+
+If the admin login key is not one SSH tries by default (for example
+`~/.ssh/id_ed25519_openbot`, fictional), pass `--private-key ~/.ssh/id_ed25519_openbot` to
+both `ansible-playbook ansible/openbot.yml ... -e openbot_action=configure` and
+`ansible-playbook ansible/tests/verify_openbot.yml`, or load it first with
+`ssh-add ~/.ssh/id_ed25519_openbot`; otherwise `configure` fails with
+`Permission denied (publickey)`. Both full commands with `--private-key`:
+
+```sh
+ANSIBLE_CONFIG=ansible/ansible.cfg \
+  ansible-playbook ansible/openbot.yml -i localhost, -e openbot_action=configure \
+  --private-key ~/.ssh/id_ed25519_openbot
+
+ANSIBLE_CONFIG=ansible/ansible.cfg \
+  ansible-playbook ansible/tests/verify_openbot.yml \
+  --private-key ~/.ssh/id_ed25519_openbot
 ```
 
 Any other action is refused with `openbot_action must be provision, start, destroy or configure`.
@@ -262,7 +301,7 @@ The start rule on the OpenBot side:
 The worker side has the mirror settings `WORKER_OPENBOT_VMID` and `WORKER_OPENBOT_NAME`;
 see [The OpenBot VM beside the worker](worker-vm.md#the-openbot-vm-beside-the-worker).
 
-`configure` runs the role `openbot_host` in this order (unproven):
+`configure` runs the role `openbot_host` in this order (proven 2026-12-24):
 
 1. Validate the operator values from `config/openbot.env` in
    `ansible/roles/openbot_host/tasks/validate.yml` before any change: Ubuntu 24.04, the
@@ -295,9 +334,17 @@ see [The OpenBot VM beside the worker](worker-vm.md#the-openbot-vm-beside-the-wo
     inactive and not masked, both update request units are inactive with their drop-ins
     loaded, and `openbotd` belongs only to its own group.
 
-Ansible checks SSH host keys, so confirm the VM's host key with one manual SSH login as the
-admin user before the first `configure` (unproven). The live check is
-`ansible/tests/verify_openbot.yml` (unproven):
+Ansible connects to the IP address from `OPENBOT_IPV4_CIDR` (`ansible/openbot.yml` and
+`ansible/tests/verify_openbot.yml` use `add_host` with `ansible_host` set to that address),
+and Ansible checks SSH host keys. So confirm the VM's host key before the first `configure`
+with one manual SSH login as the admin user: connect by address, `ssh admin@192.0.2.30`,
+after comparing the fingerprint it offers with the one shown on the VM console (for example
+`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` run there) `(proven 2026-12-24)`. A key
+trusted only under an SSH alias that uses `HostKeyAlias` is stored under the alias, and
+Ansible then stops with `No ED25519 host key is known`; trust the key for the address as
+well after the same fingerprint comparison. Never turn host key checking off: do not use
+`StrictHostKeyChecking=no` or `ANSIBLE_HOST_KEY_CHECKING=False`. The live check is
+`ansible/tests/verify_openbot.yml` `(proven 2026-12-24)`:
 
 ```sh
 ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook ansible/tests/verify_openbot.yml
@@ -311,7 +358,7 @@ the VM once and repeats the version, timer, request-unit, Signal and firewall ch
 
 ## Signing in
 
-(unproven) After `configure` succeeds, SSH to the VM as the admin user (from the address in
+(proven 2026-12-24) After `configure` succeeds, SSH to the VM as the admin user (from the address in
 `OPENBOT_ADMIN_IPV4`), run `sudo openbot login`, and enter the code OpenBot sends by email:
 
 ```sh
@@ -336,7 +383,8 @@ account address is passed to the release setup script; the Signal address goes i
 The official service holds the keys that give access to hosts and sees connection metadata,
 while Team data is encrypted end to end. The VM and its firewall are therefore the boundary:
 keep nothing on the VM it does not need, and keep the LAN closed except for the allowlist.
-The official service's behaviour and the provider sign-ins are unproven here `(unproven)`.
+The official account service, Signal and the provider sign-ins were used during the go-live on
+2026-12-24, including a task sent through them `(proven 2026-12-24)`.
 
 ## LAN allowlist
 
@@ -387,7 +435,7 @@ All steps are unproven on a real host `(unproven)`.
    `OPENBOT_VERSION` before and after its reboot, and the LAN stays blocked.
 
 Going back to an older release means restoring the backup, because OpenBot's setup script
-refuses a version older than the installed one.
+refuses a version older than the installed one `(unproven)`.
 
 ## Why the VM does not update itself
 
@@ -405,9 +453,12 @@ hand is unproven on a real host `(unproven)`.
 
 ## Backup and restore
 
-(unproven) The owner sets up a weekly Proxmox backup job of the whole VM (in the web
+(proven 2026-12-24) The owner sets up a weekly Proxmox backup job of the whole VM (in the web
 interface under Datacenter, Backup, or with `vzdump` using `--storage`, `--mode snapshot` and
-`--compress zstd`). Run one backup manually before every update:
+`--compress zstd`).
+
+Run one backup manually before every update `(unproven)`; this backup belongs to the monthly
+update steps and stays unproven:
 
 ```sh
 vzdump 121 --storage <backup storage> --mode snapshot --compress zstd
@@ -416,13 +467,14 @@ vzdump 121 --storage <backup storage> --mode snapshot --compress zstd
 Backups hold the OpenBot account sign-in and the AI provider sign-ins, so keep them on
 storage only the owner can read, give neither the OpenBot token nor the worker token any
 grant there, and never copy a backup off the host unencrypted. Use `--protected 1` (which
-needs `--storage`) for the pre-update backup so pruning keeps it:
+needs `--storage`) for the pre-update backup so pruning keeps it `(unproven)`; this protected
+backup belongs to the monthly update steps and stays unproven:
 
 ```sh
 vzdump 121 --storage <backup storage> --mode snapshot --compress zstd --protected 1
 ```
 
-Restore test, at least after the first backup `(unproven)`:
+Restore test, at least after the first backup `(proven 2026-12-24)`:
 
 1. Shut the original VM down from inside. It must stay off, because the copy comes up with
    the same address.
@@ -447,20 +499,30 @@ Restore test, at least after the first backup `(unproven)`:
    `qm destroy 131`.
 6. Start the original VM with the playbook (`-e openbot_action=start`).
 
+## Proven on a real host
+
+The owner ran these steps once, by hand, on a real host during the go-live on 2026-12-24.
+They are not tested automatically; they are marked `(proven 2026-12-24)` throughout this
+document:
+
+- The Proxmox token, its grants and the permission check.
+- Staging and verifying the Ubuntu 24.04 image.
+- `provision`, `start` and `configure`.
+- The manual host key check before the first `configure`.
+- `verify_openbot.yml`.
+- `sudo openbot login` with the emailed code.
+- The AI provider sign-ins.
+- Using the official account service and Signal, including a task sent through them.
+- The weekly backup job.
+- One restore test.
+
 ## Not proven here
 
-Every step in this document is unproven on a real host. The tests only prove the rendered
-files, templates and the shared module offline against a fake Proxmox API; nothing here has
-been run on a real host. The unproven steps are:
+The tests only prove the rendered files, templates and the shared module offline against a
+fake Proxmox API. These steps are still marked `(unproven)`:
 
-- Giving and checking the OpenBot Proxmox token (and its permission checks) `(unproven)`.
-- Staging the Ubuntu 24.04 image and verifying it `(unproven)`.
-- Running `provision`, `start`, `destroy` and `configure`, including the manual host-key
-  check before the first `configure`, and running `verify_openbot.yml` `(unproven)`.
-- `sudo openbot login`, the emailed code, signing in to each AI provider, and the official
-  account service and Signal behaviour `(unproven)`.
-- Editing `OPENBOT_LAN_ALLOW`, rerunning `configure` and checking the nftables rules
-  `(unproven)`.
-- Each update step and rolling back by restoring a backup `(unproven)`.
-- The weekly backup job, the manual `vzdump` backup with `--protected 1`, and the restore
-  test with its manual destroy and restart `(unproven)`.
+- Destroying the VM through the playbook.
+- Adding an `OPENBOT_LAN_ALLOW` pair, rerunning `configure` and checking its nftables rule.
+- The monthly update steps, including the `--protected 1` backup.
+- Going back to an older release by restoring a backup.
+- Changing the blocked update units by hand.
