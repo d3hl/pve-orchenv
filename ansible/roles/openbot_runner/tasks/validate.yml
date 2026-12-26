@@ -1,0 +1,69 @@
+---
+# Fixed pre-change checks. A missing or non-absolute Handoff Folder path, a missing
+# openbotd account or group, or a missing OpenBot CLI stops the run before any change.
+- name: Validate the Handoff Folder path
+  ansible.builtin.assert:
+    that:
+      - openbot_runner_handoff_root is defined
+      - openbot_runner_handoff_root is string
+      - openbot_runner_handoff_root == (openbot_runner_handoff_root | trim)
+      - openbot_runner_handoff_root is match(openbot_runner_handoff_root_pattern)
+      - openbot_runner_handoff_root is not search('[\r\n]')
+      - openbot_runner_handoff_root is not search('(^|/)[.]{1,2}(/|$)')
+    fail_msg: >-
+      OPENBOT_HANDOFF_ROOT in config/openbot.env must be an absolute path
+      without a trailing slash or . / .. segments
+    quiet: true
+
+- name: Read the OpenBot service account
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ openbot_runner_service_user }}"
+    fail_key: false
+
+- name: Read the OpenBot service group
+  ansible.builtin.getent:
+    database: group
+    key: "{{ openbot_runner_service_group }}"
+    fail_key: false
+
+- name: Check the OpenBot service account and group exist
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.getent_passwd is defined
+      - openbot_runner_service_user in ansible_facts.getent_passwd
+      - ansible_facts.getent_passwd[openbot_runner_service_user] is not none
+      - ansible_facts.getent_group is defined
+      - openbot_runner_service_group in ansible_facts.getent_group
+      - ansible_facts.getent_group[openbot_runner_service_group] is not none
+    fail_msg: >-
+      the openbotd account and group must exist before running configure-runner;
+      run configure first
+    quiet: true
+
+- name: Check the OpenBot CLI script
+  ansible.builtin.stat:
+    path: "{{ openbot_runner_cli_path }}"
+    follow: true
+  register: openbot_runner_cli_stat
+
+- name: Check the Node.js binary
+  ansible.builtin.stat:
+    path: "{{ openbot_runner_node_path }}"
+    follow: true
+  register: openbot_runner_node_stat
+
+- name: Assert the OpenBot CLI and Node.js binary exist
+  ansible.builtin.assert:
+    that:
+      - openbot_runner_cli_stat.stat is defined
+      - openbot_runner_cli_stat.stat.exists | default(false)
+      - openbot_runner_cli_stat.stat.isreg | default(false)
+      - openbot_runner_node_stat.stat is defined
+      - openbot_runner_node_stat.stat.exists | default(false)
+      - openbot_runner_node_stat.stat.isreg | default(false)
+      - openbot_runner_node_stat.stat.executable | default(false)
+    fail_msg: >-
+      the OpenBot CLI (/opt/OpenBot/app/resources/cli/openbot-cli.mjs) and
+      /usr/bin/node must exist before running configure-runner; run configure first
+    quiet: true

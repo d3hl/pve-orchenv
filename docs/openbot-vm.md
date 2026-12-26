@@ -14,7 +14,7 @@ address is from TEST-NET-1 (`192.0.2.0/24`).
 ## What runs where
 
 Only the operator runs `ansible/openbot.yml`; no automated workflow calls it. The playbook
-accepts the four actions `provision`, `start`, `destroy` and `configure`:
+accepts the five actions `provision`, `start`, `destroy`, `configure` and `configure-runner`:
 
 - The role `openbot_vm` runs `provision`, `start` and `destroy` through
   `ansible/roles/openbot_vm/library/pve_worker_vm.py`, which is a symlink to the worker's
@@ -24,6 +24,11 @@ accepts the four actions `provision`, `start`, `destroy` and `configure`:
   before the module runs.
 - The role `openbot_host` runs `configure` over SSH as `OPENBOT_CI_USER`, from the admin
   machine in `OPENBOT_ADMIN_IPV4`.
+- The role `openbot_runner` runs `configure-runner` over SSH as `OPENBOT_CI_USER`, from the
+  admin machine in `OPENBOT_ADMIN_IPV4`, in a separate play so `configure` and
+  `configure-runner` never run each other's role. It sets up the dedicated `openbot-runner`
+  account, its private state folder, its single sudoers rule, and the top-level Handoff
+  Folder; installing and registering the runner software stays a manual operator step.
 - `ansible/tests/verify_openbot.yml` is the live check for the configured host. It reads
   `config/openbot.env`, connects over SSH as `OPENBOT_CI_USER` from the admin address, and
   reboots the VM once.
@@ -46,7 +51,9 @@ the file format matters:
 
 The lifecycle keys are read by `ansible/roles/openbot_vm/defaults/main.yml`. The configure
 keys are read by `ansible/roles/openbot_host/defaults/main.yml` and checked by
-`ansible/roles/openbot_host/tasks/validate.yml` before any change.
+`ansible/roles/openbot_host/tasks/validate.yml` before any change. The runner key
+`OPENBOT_HANDOFF_ROOT` is read by `ansible/roles/openbot_runner/defaults/main.yml` and
+checked by `ansible/roles/openbot_runner/tasks/validate.yml` before any change.
 
 | Key | Fictional example | Rule the code enforces |
 |---|---|---|
@@ -75,6 +82,7 @@ keys are read by `ansible/roles/openbot_host/defaults/main.yml` and checked by
 | `OPENBOT_ADMIN_IPV4` | `192.0.2.10` | One IPv4 host address, not starting with `0.` or `127.`; the only address allowed to SSH in and the address from which `configure` runs. |
 | `OPENBOT_NEVER_ALLOW` | `192.0.2.1,192.0.2.10,192.0.2.40` | Comma-separated, at least one IPv4 address: unique host addresses other than `0.` or `127.` addresses, never reachable outbound. |
 | `OPENBOT_LAN_ALLOW` | *(empty)* | Comma-separated `address:port` pairs, may be empty: unique IPv4 address and TCP port pairs (port 1-65535 without leading zeroes), addresses not in `OPENBOT_NEVER_ALLOW` and not starting with `0.` or `127.`. |
+| `OPENBOT_HANDOFF_ROOT` | `/srv/openbot/handoff` | Required for `configure-runner`. An absolute path to the top-level Handoff Folder without a trailing slash or `.` / `..` segments; a missing or malformed value stops `configure-runner` before any change. |
 
 The exact `validate.yml` refusal messages are:
 
@@ -115,6 +123,7 @@ OPENBOT_NTP_IPV4=192.0.2.123
 OPENBOT_ADMIN_IPV4=192.0.2.10
 OPENBOT_NEVER_ALLOW=192.0.2.1,192.0.2.10,192.0.2.40
 OPENBOT_LAN_ALLOW=
+OPENBOT_HANDOFF_ROOT=/srv/openbot/handoff
 ```
 
 `OPENBOT_PVE_TOKEN_SECRET` is never in `config/openbot.env`. It comes from the environment
@@ -122,7 +131,7 @@ through the `ansible.builtin.env` lookup and is injected by `op run` from
 `config/openbot.op.env`, which holds only `OPENBOT_PVE_TOKEN_SECRET=op://<vault>/<item>/<field>`.
 The secret must be the UUID Proxmox issued. The module marks it `no_log`, refuses any
 non-UUID value before opening a connection, and withholds any response or result that
-contains it. `configure` needs no token and reads no PVE token.
+contains it. Neither `configure` nor `configure-runner` needs or reads a PVE token.
 
 ### Proxmox API errors
 
@@ -233,10 +242,10 @@ Record the `stat -c %s` output as `OPENBOT_IMAGE_SIZE` and set
 
 Run every command from the repository root on the admin machine whose address is
 `OPENBOT_ADMIN_IPV4`, because the OpenBot firewall allows SSH only from there. Lifecycle
-actions inject `OPENBOT_PVE_TOKEN_SECRET` with `op run`; `configure` needs no token and
-reads no PVE token. The four actions are the ones named in the header of
+actions inject `OPENBOT_PVE_TOKEN_SECRET` with `op run`; `configure` and `configure-runner`
+need no token and read no PVE token. The five actions are the ones named in the header of
 `ansible/openbot.yml`: `provision`, `start` and `configure` were run once during the
-go-live on 2026-12-24 and `destroy` was not:
+go-live on 2026-12-24, while `destroy` and `configure-runner` have not been run yet:
 
 ```sh
 # provision (proven 2026-12-24)
@@ -258,14 +267,19 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
 # configure (proven 2026-12-24)
 ANSIBLE_CONFIG=ansible/ansible.cfg \
   ansible-playbook ansible/openbot.yml -i localhost, -e openbot_action=configure
+
+# configure-runner (unproven)
+ANSIBLE_CONFIG=ansible/ansible.cfg \
+  ansible-playbook ansible/openbot.yml -i localhost, -e openbot_action=configure-runner
 ```
 
 If the admin login key is not one SSH tries by default (for example
 `~/.ssh/id_ed25519_openbot`, fictional), pass `--private-key ~/.ssh/id_ed25519_openbot` to
-both `ansible-playbook ansible/openbot.yml ... -e openbot_action=configure` and
+`ansible-playbook ansible/openbot.yml ... -e openbot_action=configure`,
+`ansible-playbook ansible/openbot.yml ... -e openbot_action=configure-runner` and
 `ansible-playbook ansible/tests/verify_openbot.yml`, or load it first with
-`ssh-add ~/.ssh/id_ed25519_openbot`; otherwise `configure` fails with
-`Permission denied (publickey)`. Both full commands with `--private-key`:
+`ssh-add ~/.ssh/id_ed25519_openbot`; otherwise SSH fails with
+`Permission denied (publickey)`. Full commands with `--private-key`:
 
 ```sh
 ANSIBLE_CONFIG=ansible/ansible.cfg \
@@ -273,13 +287,18 @@ ANSIBLE_CONFIG=ansible/ansible.cfg \
   --private-key ~/.ssh/id_ed25519_openbot
 
 ANSIBLE_CONFIG=ansible/ansible.cfg \
+  ansible-playbook ansible/openbot.yml -i localhost, -e openbot_action=configure-runner \
+  --private-key ~/.ssh/id_ed25519_openbot
+
+ANSIBLE_CONFIG=ansible/ansible.cfg \
   ansible-playbook ansible/tests/verify_openbot.yml \
   --private-key ~/.ssh/id_ed25519_openbot
 ```
 
-Any other action is refused with `openbot_action must be provision, start, destroy or configure`.
-`configure` refuses unless `OPENBOT_IPV4_CIDR` holds one IPv4 host address and
-`OPENBOT_CI_USER` a valid admin login, with
+Any other action is refused with
+`openbot_action must be provision, start, destroy, configure or configure-runner`.
+`configure` and `configure-runner` refuse unless `OPENBOT_IPV4_CIDR` holds one IPv4 host
+address and `OPENBOT_CI_USER` a valid admin login, with
 `OPENBOT_IPV4_CIDR and OPENBOT_CI_USER in config/openbot.env must hold one IPv4 host address and the admin user`.
 `destroy` refuses unless `openbot_confirm` equals `OPENBOT_NAME` and the VM is stopped: shut
 the guest down from inside it first.
@@ -355,6 +374,40 @@ units, the running process's Signal address, that the service user cannot reach 
 ports 22, 80, 443 and 8006 (the gateway, every `OPENBOT_NEVER_ALLOW` address and fixed
 private ranges) or use sudo, that IPv6 is disabled and that public HTTPS works, then reboots
 the VM once and repeats the version, timer, request-unit, Signal and firewall checks.
+
+## Runner account
+
+(unproven) `configure-runner` runs only the `openbot_runner` role (never `openbot_host`),
+so the self-hosted GitHub Actions runner can run under its own limited account instead of
+the admin account. Before changing anything, `ansible/roles/openbot_runner/tasks/validate.yml`
+checks that `OPENBOT_HANDOFF_ROOT` in `config/openbot.env` is an absolute path (no trailing
+slash or `.` / `..` segments), that the `openbotd` account and group exist, and that
+`/opt/OpenBot/app/resources/cli/openbot-cli.mjs` and `/usr/bin/node` exist on the host.
+
+When those checks pass, `openbot_runner` sets up the lasting access boundary:
+
+- Creates the system account `openbot-runner` with a locked password, home directory
+  `/var/lib/openbot-runner`, and `openbotd` as its only supplementary group (so `chmod` on
+  shared folders keeps their setgid bit).
+- Creates `/var/lib/openbot-runner/state` owned by `openbot-runner:openbot-runner` with mode
+  `0700` for the runner's private state file.
+- Installs `/etc/sudoers.d/50-openbot-runner` (`root:root`, mode `0440`), checked with
+  `visudo -cf` before it is put in place. Its only rule lets `openbot-runner` run
+  `/usr/bin/node /opt/OpenBot/app/resources/cli/openbot-cli.mjs` with any arguments as
+  `openbotd` without a password. It grants no root access and no other `sudo` command.
+- Sets the top-level directory named by `OPENBOT_HANDOFF_ROOT` to owner `openbot-runner`,
+  group `openbotd`, and mode `2775` without recursing, leaving existing files inside it
+  untouched.
+
+What the `openbot-runner` account may do: run workflow jobs as itself, read and write its
+private state directory and shared `openbotd`-group handoff folders, and invoke the OpenBot
+CLI as `openbotd` through `sudo -n -u openbotd`. It has no password login, no SSH access
+(`AllowUsers` in `sshd` remains limited to `OPENBOT_CI_USER`), and no `sudo` access to
+`root` or any other command.
+
+Installing, registering, starting and updating the GitHub Actions runner software remain
+manual operator steps (registration requires a short-lived token), as do copying any
+existing state file and switching over from a previous runner.
 
 ## Signing in
 
@@ -522,6 +575,7 @@ The tests only prove the rendered files, templates and the shared module offline
 fake Proxmox API. These steps are still marked `(unproven)`:
 
 - Destroying the VM through the playbook.
+- Running `configure-runner` against a real host.
 - Adding an `OPENBOT_LAN_ALLOW` pair, rerunning `configure` and checking its nftables rule.
 - The monthly update steps, including the `--protected 1` backup.
 - Going back to an older release by restoring a backup.

@@ -1551,13 +1551,18 @@ def test_handlers():
 
 def test_openbot_playbook_shape():
     playbook = load_yaml(OPENBOT_PLAYBOOK)
-    assert isinstance(playbook, list) and len(playbook) == 2
+    assert isinstance(playbook, list) and len(playbook) == 3
     play = playbook[0]
     assert play["name"]
     assert play["hosts"] == "localhost"
     assert play["connection"] == "local"
     assert play["gather_facts"] is False
-    assert play["roles"] == [{"role": "openbot_vm", "when": "openbot_action != 'configure'"}]
+    assert play["roles"] == [
+        {
+            "role": "openbot_vm",
+            "when": "openbot_action not in ['configure', 'configure-runner']",
+        }
+    ]
     assert play["vars"]["openbot_play_env_file"] == "{{ playbook_dir }}/../config/openbot.env"
     assert "OPENBOT_IPV4_CIDR" in play["vars"]["openbot_play_address"]
     assert "openbot_play_env_file" in play["vars"]["openbot_play_address"]
@@ -1575,14 +1580,17 @@ def test_openbot_playbook_shape():
     match = re.search(r"\[([^\]]*)\]", conditions[1])
     assert match is not None
     allowed = ast.literal_eval(f"[{match.group(1)}]")
-    assert set(allowed) == {"provision", "start", "destroy", "configure"}
-    assert assertion["fail_msg"] == "openbot_action must be provision, start, destroy or configure"
+    assert set(allowed) == {"provision", "start", "destroy", "configure", "configure-runner"}
+    assert (
+        assertion["fail_msg"]
+        == "openbot_action must be provision, start, destroy, configure or configure-runner"
+    )
 
     tasks = play["tasks"]
-    assert len(tasks) == 2
+    assert len(tasks) == 3
     assert tasks[0]["name"] == "Check the OpenBot host address and admin user"
     assert "ansible.builtin.assert" in tasks[0]
-    assert tasks[0]["when"] == "openbot_action == 'configure'"
+    assert tasks[0]["when"] == "openbot_action in ['configure', 'configure-runner']"
     assert tasks[1]["name"] == "Add the OpenBot host for configuration"
     assert tasks[1]["ansible.builtin.add_host"] == {
         "name": "openbot-host",
@@ -1591,6 +1599,14 @@ def test_openbot_playbook_shape():
         "ansible_user": "{{ openbot_play_admin_user }}",
     }
     assert tasks[1]["when"] == "openbot_action == 'configure'"
+    assert tasks[2]["name"] == "Add the OpenBot host for runner configuration"
+    assert tasks[2]["ansible.builtin.add_host"] == {
+        "name": "openbot-host",
+        "groups": ["openbot_runner"],
+        "ansible_host": "{{ openbot_play_address }}",
+        "ansible_user": "{{ openbot_play_admin_user }}",
+    }
+    assert tasks[2]["when"] == "openbot_action == 'configure-runner'"
 
     second = playbook[1]
     assert second["name"] == "Configure the OpenBot host"
@@ -1600,13 +1616,20 @@ def test_openbot_playbook_shape():
     assert second["force_handlers"] is True
     assert second["roles"] == [{"role": "openbot_host"}]
 
+    third = playbook[2]
+    assert third["name"] == "Configure the OpenBot runner"
+    assert third["hosts"] == "openbot_runner"
+    assert third["become"] is True
+    assert third["gather_facts"] is False
+    assert third["roles"] == [{"role": "openbot_runner"}]
+
 
 def test_openbot_action_check():
     play = load_yaml(OPENBOT_PLAYBOOK)[0]
     conditions = play["pre_tasks"][0]["ansible.builtin.assert"]["that"]
-    for action in ("provision", "start", "destroy", "configure"):
+    for action in ("provision", "start", "destroy", "configure", "configure-runner"):
         assert holds(conditions, {"openbot_action": action}) is True
-    for action in ("reinstall", "", "Configure", MISSING):
+    for action in ("reinstall", "", "Configure", "Configure-Runner", "configure_runner", MISSING):
         assert holds(conditions, {"openbot_action": action}) is False
 
 

@@ -1,0 +1,12 @@
+---
+# Role-internal values. Vars (not defaults) so inventory cannot change them.
+openbot_runner_user: openbot-runner
+openbot_runner_home: /var/lib/openbot-runner
+openbot_runner_state_dir: /var/lib/openbot-runner/state
+openbot_runner_service_user: openbotd
+openbot_runner_service_group: openbotd
+openbot_runner_node_path: /usr/bin/node
+openbot_runner_cli_path: /opt/OpenBot/app/resources/cli/openbot-cli.mjs
+openbot_runner_sudoers_path: /etc/sudoers.d/50-openbot-runner
+# Canonical absolute path: not '/', no empty segments, no trailing slash, no CR/LF.
+openbot_runner_handoff_root_pattern: '^/(?:[^/\r\n]+(?:/[^/\r\n]+)*)$'

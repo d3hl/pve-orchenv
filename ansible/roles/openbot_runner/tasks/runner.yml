@@ -1,0 +1,40 @@
+---
+# Dedicated unprivileged account for the self-hosted GitHub Actions runner.
+# Its only sudo privilege is running the OpenBot CLI as openbotd.
+- name: Create the OpenBot runner account
+  ansible.builtin.user:
+    name: "{{ openbot_runner_user }}"
+    system: true
+    shell: /bin/bash
+    home: "{{ openbot_runner_home }}"
+    create_home: true
+    groups:
+      - "{{ openbot_runner_service_group }}"
+    append: false
+    password_lock: true
+
+- name: Create the OpenBot runner state directory
+  ansible.builtin.file:
+    path: "{{ openbot_runner_state_dir }}"
+    state: directory
+    owner: "{{ openbot_runner_user }}"
+    group: "{{ openbot_runner_user }}"
+    mode: "0700"
+
+- name: Install the OpenBot runner sudoers rule
+  ansible.builtin.template:
+    src: sudoers-openbot-runner.j2
+    dest: "{{ openbot_runner_sudoers_path }}"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+
+- name: Manage the top-level OpenBot handoff folder
+  ansible.builtin.file:
+    path: "{{ openbot_runner_handoff_root }}"
+    state: directory
+    owner: "{{ openbot_runner_user }}"
+    group: "{{ openbot_runner_service_group }}"
+    mode: "2775"
+    recurse: false

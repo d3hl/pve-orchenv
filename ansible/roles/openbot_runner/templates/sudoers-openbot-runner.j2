@@ -1,0 +1,3 @@
+# Managed by Ansible (openbot_runner).
+# Allow only the OpenBot CLI as {{ openbot_runner_service_user }}, without a password.
+{{ openbot_runner_user }} ALL=({{ openbot_runner_service_user }}) NOPASSWD: {{ openbot_runner_node_path }} {{ openbot_runner_cli_path }}, {{ openbot_runner_node_path }} {{ openbot_runner_cli_path }} *

@@ -1,0 +1,6 @@
+---
+# Operator values from the gitignored config/openbot.env; a missing or non-absolute
+# path stops the run before any change.
+openbot_runner_env_file: "{{ playbook_dir }}/../config/openbot.env"
+openbot_runner_handoff_root: >-
+  {{ lookup('ansible.builtin.ini', 'OPENBOT_HANDOFF_ROOT type=properties file=' ~ openbot_runner_env_file) }}
