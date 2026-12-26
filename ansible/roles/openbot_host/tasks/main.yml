@@ -11,6 +11,9 @@
 - name: Configure SSH
   ansible.builtin.import_tasks: ssh.yml
 
+- name: Configure GitHub SSH access
+  ansible.builtin.import_tasks: github_ssh.yml
+
 - name: Configure time
   ansible.builtin.import_tasks: time.yml
 

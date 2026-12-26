@@ -1,0 +1,78 @@
+---
+# GitHub read-only access for the OpenBot handoff vault. The deploy key at
+# openbot_host_github_deploy_key_path is provided by the operator; this file only
+# references its path and never reads, copies or prints its contents.
+- name: Read the OpenBot admin account
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ openbot_host_admin_user }}"
+
+- name: Check the OpenBot admin account
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.getent_passwd is defined
+      - openbot_host_admin_user in ansible_facts.getent_passwd
+      - ansible_facts.getent_passwd[openbot_host_admin_user][4] is match('^/[^\r\n]+$')
+    fail_msg: OPENBOT_CI_USER must name an existing admin account with an absolute home directory
+    quiet: true
+
+- name: Create the admin SSH directory
+  ansible.builtin.file:
+    path: "{{ openbot_host_admin_home }}/.ssh"
+    state: directory
+    owner: "{{ openbot_host_admin_user }}"
+    group: "{{ openbot_host_admin_user }}"
+    mode: "0700"
+
+- name: Configure the GitHub deploy-key SSH alias
+  ansible.builtin.blockinfile:
+    path: "{{ openbot_host_admin_home }}/.ssh/config"
+    create: true
+    owner: "{{ openbot_host_admin_user }}"
+    group: "{{ openbot_host_admin_user }}"
+    mode: "0600"
+    insertbefore: BOF
+    marker: "# {mark} ANSIBLE MANAGED BLOCK github.com deploy key"
+    block: |
+      Host github.com
+        HostName ssh.github.com
+        Port 443
+        User git
+        IdentityFile {{ openbot_host_github_deploy_key_path }}
+        IdentitiesOnly yes
+
+- name: Pin the GitHub SSH host key
+  ansible.builtin.blockinfile:
+    path: "{{ openbot_host_admin_home }}/.ssh/known_hosts"
+    create: true
+    owner: "{{ openbot_host_admin_user }}"
+    group: "{{ openbot_host_admin_user }}"
+    mode: "0644"
+    marker: "# {mark} ANSIBLE MANAGED BLOCK ssh.github.com:443 host key"
+    block: |
+      {{ openbot_host_github_known_hosts_entry }}
+
+- name: Read the pinned GitHub host key fingerprint
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/ssh-keygen
+      - -lf
+      - "{{ openbot_host_admin_home }}/.ssh/known_hosts"
+      - -F
+      - "{{ openbot_host_github_host }}"
+  register: openbot_host_github_host_key_check
+  changed_when: false
+  failed_when: false
+
+- name: Check the pinned GitHub host key fingerprint
+  ansible.builtin.assert:
+    that:
+      - openbot_host_github_host_key_check.rc == 0
+      - >-
+        (openbot_host_github_host_key_check.stdout_lines
+        | reject('match', '^#')
+        | list) == [openbot_host_github_host_fingerprint_line]
+    fail_msg: >-
+      the admin known_hosts entry for [ssh.github.com]:443 must be the GitHub ED25519
+      key with fingerprint SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+    quiet: true
