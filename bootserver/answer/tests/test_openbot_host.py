@@ -6,7 +6,9 @@ loaded as YAML, and every behaviour is checked against fictional values only.
 from __future__ import annotations
 
 import ast
+import base64
 import copy
+import hashlib
 import re
 from pathlib import Path
 
@@ -46,7 +48,13 @@ class _Missing:
 MISSING = _Missing()
 
 FICTIONAL = {
-    "ansible_facts": {"distribution": "Ubuntu", "distribution_version": "24.04"},
+    "ansible_facts": {
+        "distribution": "Ubuntu",
+        "distribution_version": "24.04",
+        "getent_passwd": {
+            "admin": ["x", "1000", "1000", "", "/home/admin", "/bin/bash"],
+        },
+    },
     "openbot_host_version": "0.95.0",
     "openbot_host_appimage_sha256": "0123456789abcdef" * 4,
     "openbot_host_auth_api_url": "https://accounts.example.test",
@@ -71,6 +79,18 @@ FIXED_RANGES = [
     "224.0.0.0/4",
     "240.0.0.0/4",
 ]
+
+DEPLOY_KEY_PATH = "/etc/openbot-handoff-vault/deploy_key"
+GITHUB_HOST = "[ssh.github.com]:443"
+GITHUB_HOST_PUBLIC_KEY = (
+    "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+)
+GITHUB_HOST_FINGERPRINT = (
+    "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+)
+GITHUB_HOST_FINGERPRINT_LINE = (
+    f"{GITHUB_HOST} ED25519 {GITHUB_HOST_FINGERPRINT}"
+)
 
 BAD_AUTH_URLS = [
     MISSING,
@@ -303,6 +323,11 @@ def non_comment_lines(text):
         for line in text.splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
+
+
+def ssh_key_fingerprint(public_key_base64):
+    digest = hashlib.sha256(base64.b64decode(public_key_base64)).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
 
 
 def update_request_check_fails(failed_when, register_name, item, lines, rc=0) -> bool:
@@ -1270,6 +1295,180 @@ def test_update_request_units_never_masked_or_removed():
     assert update_request_unit_violations(install_tasks)
 
 
+def test_github_ssh_tasks_read_admin_and_write_admin_files():
+    tasks = list(tasks_of(TASKS / "github_ssh.yml"))
+    assert [task.get("name") for _, _, task in tasks] == [
+        "Read the OpenBot admin account",
+        "Check the OpenBot admin account",
+        "Create the admin SSH directory",
+        "Configure the GitHub deploy-key SSH alias",
+        "Pin the GitHub SSH host key",
+        "Read the pinned GitHub host key fingerprint",
+        "Check the pinned GitHub host key fingerprint",
+    ]
+
+    module, arguments, _ = tasks[0]
+    assert module == "ansible.builtin.getent"
+    assert arguments == {
+        "database": "passwd",
+        "key": "{{ openbot_host_admin_user }}",
+    }
+
+    module, arguments, _ = tasks[1]
+    assert module == "ansible.builtin.assert"
+    conditions = arguments["that"]
+
+    def admin_passes(facts):
+        variables = dict(FICTIONAL)
+        variables["ansible_facts"] = facts
+        return holds(conditions, variables)
+
+    assert admin_passes(FICTIONAL["ansible_facts"]) is True
+    assert admin_passes({"distribution": "Ubuntu", "distribution_version": "24.04"}) is False
+    assert admin_passes({"getent_passwd": {}}) is False
+    assert admin_passes({"getent_passwd": {"admin": ["x", "0", "0", "", "", "/bin/sh"]}}) is False
+
+    module, arguments, _ = tasks[2]
+    assert module == "ansible.builtin.file"
+    assert arguments == {
+        "path": "{{ openbot_host_admin_home }}/.ssh",
+        "state": "directory",
+        "owner": "{{ openbot_host_admin_user }}",
+        "group": "{{ openbot_host_admin_user }}",
+        "mode": "0700",
+    }
+    assert render_text(arguments["path"]) == "/home/admin/.ssh"
+
+    module, arguments, _ = tasks[3]
+    assert module == "ansible.builtin.blockinfile"
+    assert arguments["path"] == "{{ openbot_host_admin_home }}/.ssh/config"
+    assert render_text(arguments["path"]) == "/home/admin/.ssh/config"
+    assert arguments["create"] is True
+    assert arguments["owner"] == "{{ openbot_host_admin_user }}"
+    assert arguments["group"] == "{{ openbot_host_admin_user }}"
+    assert arguments["mode"] == "0600"
+    assert "{mark}" in arguments["marker"]
+
+    module, arguments, _ = tasks[4]
+    assert module == "ansible.builtin.blockinfile"
+    assert arguments["path"] == "{{ openbot_host_admin_home }}/.ssh/known_hosts"
+    assert render_text(arguments["path"]) == "/home/admin/.ssh/known_hosts"
+    assert arguments["create"] is True
+    assert arguments["owner"] == "{{ openbot_host_admin_user }}"
+    assert arguments["group"] == "{{ openbot_host_admin_user }}"
+    assert arguments["mode"] == "0644"
+    assert "{mark}" in arguments["marker"]
+    assert render_text(arguments["block"]).strip() == (
+        f"{GITHUB_HOST} ssh-ed25519 {GITHUB_HOST_PUBLIC_KEY}"
+    )
+
+    module, arguments, task = tasks[5]
+    assert module == "ansible.builtin.command"
+    assert render_value(arguments["argv"]) == [
+        "/usr/bin/ssh-keygen",
+        "-lf",
+        "/home/admin/.ssh/known_hosts",
+        "-F",
+        GITHUB_HOST,
+    ]
+    assert task["register"] == "openbot_host_github_host_key_check"
+    assert task["changed_when"] is False
+    assert task.get("failed_when") is False
+
+    module, arguments, _ = tasks[6]
+    assert module == "ansible.builtin.assert"
+    assert GITHUB_HOST_FINGERPRINT in arguments["fail_msg"]
+    assert GITHUB_HOST in arguments["fail_msg"]
+
+
+def test_github_ssh_rendered_config_has_port_443_alias():
+    tasks = list(tasks_of(TASKS / "github_ssh.yml"))
+    config_task = tasks[3]
+    block = render_text(config_task[1]["block"])
+    assert non_comment_lines(block) == [
+        "Host github.com",
+        "HostName ssh.github.com",
+        "Port 443",
+        "User git",
+        f"IdentityFile {DEPLOY_KEY_PATH}",
+        "IdentitiesOnly yes",
+    ]
+    assert f"IdentityFile {DEPLOY_KEY_PATH}" in block
+    assert "Port 443" in block
+    assert "HostName ssh.github.com" in block
+    assert "User git" in block
+    assert "IdentitiesOnly yes" in block
+
+
+def test_github_ssh_host_key_is_pinned_with_its_fingerprint():
+    vars_ = load_yaml(VARS_FILE)
+    assert vars_["openbot_host_github_deploy_key_path"] == DEPLOY_KEY_PATH
+    assert vars_["openbot_host_github_host"] == GITHUB_HOST
+    assert vars_["openbot_host_github_host_public_key"] == GITHUB_HOST_PUBLIC_KEY
+    assert vars_["openbot_host_github_host_fingerprint"] == GITHUB_HOST_FINGERPRINT
+    assert render_text("{{ openbot_host_github_known_hosts_entry }}") == (
+        f"{GITHUB_HOST} ssh-ed25519 {GITHUB_HOST_PUBLIC_KEY}"
+    )
+    assert render_text("{{ openbot_host_github_host_fingerprint_line }}") == (
+        GITHUB_HOST_FINGERPRINT_LINE
+    )
+    assert ssh_key_fingerprint(GITHUB_HOST_PUBLIC_KEY) == GITHUB_HOST_FINGERPRINT
+
+
+def test_github_ssh_fingerprint_assertion_passes_only_the_pinned_key():
+    tasks = list(tasks_of(TASKS / "github_ssh.yml"))
+    _, arguments, _ = tasks[6]
+    conditions = arguments["that"]
+
+    def passes(lines, rc=0):
+        variables = dict(FICTIONAL)
+        variables["openbot_host_github_host_key_check"] = {
+            "rc": rc,
+            "stdout_lines": lines,
+        }
+        return holds(conditions, variables)
+
+    found = [f"# Host {GITHUB_HOST} found: line 2 ", GITHUB_HOST_FINGERPRINT_LINE]
+    assert passes(found) is True
+    assert passes([GITHUB_HOST_FINGERPRINT_LINE]) is True
+    assert passes(found, rc=1) is False
+    assert passes([found[0]]) is False
+    assert passes([]) is False
+    assert passes(
+        found[:1] + [f"{GITHUB_HOST} ED25519 SHA256:wrongfingerprint"]
+    ) is False
+    assert passes(
+        found + [f"{GITHUB_HOST} ED25519 SHA256:wrongfingerprint"]
+    ) is False
+
+
+def test_github_ssh_never_reads_or_copies_the_private_key():
+    for path in sorted(ROLE.rglob("*")):
+        if not path.is_file():
+            continue
+        text = path.read_text()
+        assert "PRIVATE KEY" not in text, path
+        assert "ssh-keyscan" not in text, path
+        assert "StrictHostKeyChecking=no" not in text, path
+        assert "StrictHostKeyChecking=accept-new" not in text, path
+        assert "ANSIBLE_HOST_KEY_CHECKING=False" not in text, path
+    for path, module, arguments, task in role_tasks():
+        if module in (
+            "ansible.builtin.slurp",
+            "ansible.builtin.fetch",
+            "ansible.builtin.copy",
+            "ansible.builtin.template",
+        ):
+            rendered = str(arguments)
+            assert DEPLOY_KEY_PATH not in rendered, (path, task)
+            assert "deploy_key" not in rendered, (path, task)
+    tasks = list(tasks_of(TASKS / "github_ssh.yml"))
+    for module, arguments, task in tasks:
+        assert module not in ("ansible.builtin.slurp", "ansible.builtin.fetch"), task
+        assert "copy" not in module, task
+    assert "lookup(" not in (TASKS / "github_ssh.yml").read_text()
+
+
 def test_install_never_uses_latest_or_public_installer():
     paths = sorted(path for path in ROLE.rglob("*") if path.is_file())
     paths += [OPENBOT_PLAYBOOK, VERIFY_OPENBOT]
@@ -1296,12 +1495,13 @@ def test_rendered_download_url():
 
 def test_role_task_order():
     tasks = load_yaml(TASKS / "main.yml")
-    assert isinstance(tasks, list) and len(tasks) == 7
+    assert isinstance(tasks, list) and len(tasks) == 8
     expected = [
         "validate.yml",
         "packages.yml",
         "accounts.yml",
         "ssh.yml",
+        "github_ssh.yml",
         "time.yml",
         "firewall.yml",
         "install.yml",
