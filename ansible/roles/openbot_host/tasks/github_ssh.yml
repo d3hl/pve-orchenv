@@ -31,6 +31,7 @@
     owner: "{{ openbot_host_admin_user }}"
     group: "{{ openbot_host_admin_user }}"
     mode: "0600"
+    insertbefore: BOF
     marker: "# {mark} ANSIBLE MANAGED BLOCK github.com deploy key"
     block: |
       Host github.com

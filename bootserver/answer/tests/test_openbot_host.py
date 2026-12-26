@@ -1347,6 +1347,7 @@ def test_github_ssh_tasks_read_admin_and_write_admin_files():
     assert arguments["owner"] == "{{ openbot_host_admin_user }}"
     assert arguments["group"] == "{{ openbot_host_admin_user }}"
     assert arguments["mode"] == "0600"
+    assert arguments["insertbefore"] == "BOF"
     assert "{mark}" in arguments["marker"]
 
     module, arguments, _ = tasks[4]
