@@ -1,0 +1,6 @@
+---
+- name: Validate runner prerequisites
+  ansible.builtin.import_tasks: validate.yml
+
+- name: Manage the OpenBot runner account and directories
+  ansible.builtin.import_tasks: runner.yml
