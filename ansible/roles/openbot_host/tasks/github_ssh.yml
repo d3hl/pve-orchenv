@@ -1,6 +1,8 @@
 ---
-# GitHub read-only access for the OpenBot handoff vault. The deploy key at
-# openbot_host_github_deploy_key_path is provided by the operator; this file only
+# GitHub SSH config for the OpenBot handoff vault. The deploy key at
+# openbot_host_github_deploy_key_path is write-enabled so openbotd can push
+# one-way mirrored handoff folders (owned 0600 openbotd:openbotd; not readable
+# by the admin account without sudo). Provided by the operator; this file only
 # references its path and never reads, copies or prints its contents.
 - name: Read the OpenBot admin account
   ansible.builtin.getent:
