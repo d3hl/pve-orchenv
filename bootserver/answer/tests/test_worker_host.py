@@ -197,6 +197,7 @@ HARDENING = [
     "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
     "SystemCallArchitectures=native",
     "SystemCallFilter=@system-service",
+    "SystemCallErrorNumber=EPERM",
     "UMask=0027",
     "MemoryHigh=5G",
     "MemoryMax=6G",
@@ -2983,6 +2984,7 @@ VERIFY_CHECKS = [
     "Check the worker can reach public HTTPS",
     "Check the worker has no sudo or Docker",
     "Check the service resource limits",
+    "Check refused system calls return an error instead of killing the process",
     "Check the service listens on loopback only",
     "Check IPv6 is disabled",
     "Check SELinux is enforcing",
@@ -3432,6 +3434,25 @@ def test_verify_checks_selinux_before_and_after_reboot():
     assert "Enforcing" in post
 
 
+@pytest.mark.parametrize(
+    ("line", "fails"),
+    [
+        ("SystemCallErrorNumber=1", False),
+        ("SystemCallErrorNumber=2147483646", True),
+        ("SystemCallErrorNumber=13", True),
+        ("", True),
+    ],
+)
+def test_verify_refused_system_calls_return_eperm(line, fails):
+    module, arguments, task = verify_task_named(
+        "Check refused system calls return an error instead of killing the process")
+    assert module == "ansible.builtin.command"
+    assert arguments["argv"] == [
+        "/usr/bin/systemctl", "show", "orca-worker", "--property=SystemCallErrorNumber"]
+    result = {"verify_syscall_error": {"stdout": line, "stdout_lines": line.splitlines()}}
+    assert holds(task["failed_when"], result) is fails
+
+
 def test_verify_loopback_check_uses_sbin_ss():
     module, arguments, task = verify_task_named("Check the service listens on loopback only")
     assert module == "ansible.builtin.command"
@@ -3739,6 +3760,10 @@ def test_docs_cover_electron_libraries_and_stay_up_checks():
         "ldd",
     ):
         assert text in section, text
+
+
+def test_docs_cover_refused_system_calls():
+    assert "SystemCallErrorNumber=EPERM" in docs_section()
 
 
 def test_docs_cover_server_runtime():
