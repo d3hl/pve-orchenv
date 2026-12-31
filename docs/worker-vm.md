@@ -435,6 +435,9 @@ sudo -u worker /usr/bin/env -C /var/lib/orca-worker -i HOME=/var/lib/orca-worker
 requires `nftables.service`, writes only `/var/lib/orca-worker`, drops all capabilities and
 new privileges, and limits itself to 6G memory (5G high), 1024 tasks and 350% CPU.
 `MemoryDenyWriteExecute` is deliberately off because Node needs a JIT.
+System calls outside `@system-service` fail with an error (`SystemCallErrorNumber=EPERM`)
+instead of killing the process, because the TypeScript 7 compiler tries `fanotify_init` when
+it starts and works without it.
 
 `configure` first runs Orca's selection entry (`orcad-local-serve-selection-entry.js`) once
 as `worker`. That run unpacks the worker-owned server runtime under
