@@ -348,6 +348,17 @@
         or 'TasksMax=1024' not in verify_limits.stdout
         or 'CPUQuotaPerSecUSec=3.500000s' not in verify_limits.stdout
 
+    - name: Check refused system calls return an error instead of killing the process
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - show
+          - orca-worker
+          - --property=SystemCallErrorNumber
+      register: verify_syscall_error
+      changed_when: false
+      failed_when: "'SystemCallErrorNumber=1' not in verify_syscall_error.stdout_lines"
+
     - name: Check the service listens on loopback only
       ansible.builtin.command:
         argv:
